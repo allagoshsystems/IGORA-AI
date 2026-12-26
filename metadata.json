@@ -1,0 +1,6 @@
+{
+  "name": "IGORA AI",
+  "description": "AI workspace by Mashariq Allagosh Systems for professional email drafting, voice mode, coding sandbox, image generation, multimodal file analysis, web and YouTube research, chat branching, persistent memory, and local GGUF model connections.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
