@@ -27,7 +27,7 @@ import {
 import type { BuilderChatTurn, MemoryItem, SandboxProject, SystemSettings } from "../types";
 import { createId, downloadTextFile, formatClientFetchError } from "../lib/storage";
 import { TerminalRunner } from "./TerminalRunner";
-import { apiUrl } from "../lib/apiBase";
+import { apiUrl, STATIC_PAGES_405_HELP } from "../lib/apiBase";
 
 interface AppBuilderProps {
   projects: SandboxProject[];
@@ -200,6 +200,10 @@ export function AppBuilder({
           memories: activeMemories,
         }),
       });
+
+      if (res.status === 405) {
+        throw new Error(STATIC_PAGES_405_HELP);
+      }
 
       if (!res.ok || !res.body) {
         const errJson = await res.json().catch(() => ({}));

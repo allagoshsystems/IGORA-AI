@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import type { SystemSettings } from "../types";
 import { formatClientFetchError, formatNumber } from "../lib/storage";
-import { apiUrl } from "../lib/apiBase";
+import { apiUrl, STATIC_PAGES_405_HELP } from "../lib/apiBase";
 
 interface WebToolsProps {
   settings: SystemSettings;
@@ -64,6 +64,7 @@ export function WebTools({ settings, onSendToChat, onAddMemory }: WebToolsProps)
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ query: ytQuery.trim(), engineMode: settings.engineMode }),
       });
+      if (res.status === 405) throw new Error(STATIC_PAGES_405_HELP);
       const data = await res.json();
       if (!res.ok) throw new Error(data?.error || "YouTube search failed.");
       setYtResult(data);
@@ -88,6 +89,7 @@ export function WebTools({ settings, onSendToChat, onAddMemory }: WebToolsProps)
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url: normalized, summarize, engineMode: settings.engineMode }),
       });
+      if (res.status === 405) throw new Error(STATIC_PAGES_405_HELP);
       const data = await res.json();
       if (!res.ok) throw new Error(data?.error || "Failed to read webpage.");
       setScrapeResult(data);

@@ -13,7 +13,7 @@ import {
 import type { EmailDraft, MemoryItem, SystemSettings } from "../types";
 import { createId, downloadTextFile, exportEmailsToCsv, formatClientFetchError } from "../lib/storage";
 import { speakText, stopSpeaking } from "../lib/speech";
-import { apiUrl } from "../lib/apiBase";
+import { apiUrl, STATIC_PAGES_405_HELP } from "../lib/apiBase";
 
 interface EmailStudioProps {
   drafts: EmailDraft[];
@@ -80,6 +80,9 @@ export function EmailStudio({
           engineMode: settings.engineMode,
         }),
       });
+      if (res.status === 405) {
+        throw new Error(STATIC_PAGES_405_HELP);
+      }
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data?.error || "Could not generate email.");

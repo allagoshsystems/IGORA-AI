@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { Play, RefreshCw, Terminal as TerminalIcon, Trash2 } from "lucide-react";
-import { apiUrl } from "../lib/apiBase";
+import { apiUrl, isPagesWithoutBackend, STATIC_PAGES_405_HELP } from "../lib/apiBase";
 
 interface RuntimeInfo {
   name: string;
@@ -62,12 +62,41 @@ export function TerminalRunner({
         headers["x-google-user-email"] = googleUserEmail;
       }
 
+      if (isPagesWithoutBackend()) {
+        const lower = clean.toLowerCase();
+        if (lower === "gcloud auth list" || lower === "gws whoami") {
+          setHistory((prev) => [
+            ...prev,
+            {
+              id: `${Date.now()}`,
+              command: clean,
+              ok: true,
+              exitCode: 0,
+              stdout: googleAccessToken
+                ? `ACTIVE ACCOUNT: ${googleUserEmail || "Signed in via Google"}\nMODE: Browser Google Workspace Session (connect an IGORA backend URL for full shell commands)`
+                : "No active Google session. Click 'Continue with Google' in the header to sign in.",
+              stderr: "",
+              durationMs: 1,
+            },
+          ]);
+          if (!cmdToRun) setCommand("");
+          return;
+        }
+        throw new Error(STATIC_PAGES_405_HELP);
+      }
+
       const res = await fetch(apiUrl("/api/tools/run"), {
         method: "POST",
         headers,
         body: JSON.stringify({ command: clean }),
       });
-      const data = await res.json();
+      if (res.status === 405) {
+        throw new Error(STATIC_PAGES_405_HELP);
+      }
+      const data = await res.json().catch(() => ({
+        ok: false,
+        error: `Server returned HTTP ${res.status}.`,
+      }));
       setHistory((prev) => [
         ...prev,
         {

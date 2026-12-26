@@ -53,7 +53,13 @@ import { ImageStudio } from "./components/ImageStudio";
 import { WebTools } from "./components/WebTools";
 import { SystemHub } from "./components/SystemHub";
 import { GoogleWorkspacePanel } from "./components/GoogleWorkspacePanel";
-import { apiUrl } from "./lib/apiBase";
+import {
+  apiUrl,
+  getApiBaseUrl,
+  inferGhcrDockerCommand,
+  isPagesWithoutBackend,
+  setApiBaseUrl,
+} from "./lib/apiBase";
 
 function createNewChat(): ChatSession {
   const now = Date.now();
@@ -100,6 +106,10 @@ export default function App() {
   const [loadedModelFile, setLoadedModelFile] = useState<string | null>(null);
   const [visionModelFile, setVisionModelFile] = useState<string | null>(null);
   const [dualLoaded, setDualLoaded] = useState(false);
+  const [needsPagesBackend, setNeedsPagesBackend] = useState<boolean>(() => isPagesWithoutBackend());
+  const [quickBackendUrl, setQuickBackendUrl] = useState<string>(() => getApiBaseUrl());
+  const [quickBackendMsg, setQuickBackendMsg] = useState<string | null>(null);
+  const [copiedDockerCmd, setCopiedDockerCmd] = useState(false);
 
   // Google Workspace OAuth state (access token kept strictly in JS memory)
   const [googleUser, setGoogleUser] = useState<User | null>(null);
@@ -625,6 +635,88 @@ export default function App() {
             </button>
           </div>
         </header>
+
+        {/* Inline GitHub Pages Backend Bridge Bar (only shown on static github.io when unconfigured) */}
+        {needsPagesBackend && (
+          <div className="border-b border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/35 dark:text-amber-100">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <span className="font-semibold">GitHub Pages Static Mode:</span>{" "}
+                Connect your IGORA Dual-GGUF + Terminal backend (Codespace, Cloud Run, or{" "}
+                <code className="font-mono">http://localhost:3000</code>) so Chat, App Builder, and Terminal can run.
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(inferGhcrDockerCommand());
+                    setCopiedDockerCmd(true);
+                    window.setTimeout(() => setCopiedDockerCmd(false), 2000);
+                  } catch {
+                    // ignore clipboard failure
+                  }
+                }}
+                className="shrink-0 rounded-md border border-amber-400/70 bg-white/80 px-2.5 py-1 font-mono text-[11px] font-medium text-amber-950 hover:bg-white dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-100"
+              >
+                {copiedDockerCmd ? "Copied docker run!" : "Copy docker run (Dual GGUF)"}
+              </button>
+            </div>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const saved = setApiBaseUrl(quickBackendUrl);
+                if (!saved) {
+                  setQuickBackendMsg("Enter a valid http:// or https:// backend URL.");
+                  return;
+                }
+                setQuickBackendMsg("Connecting...");
+                try {
+                  const res = await fetch(apiUrl("/api/health"), { signal: AbortSignal.timeout(6000) });
+                  const d = await res.json();
+                  if (res.ok && d?.ok) {
+                    setLoadedModelFile(typeof d.loadedModelFile === "string" ? d.loadedModelFile : null);
+                    setVisionModelFile(typeof d.visionModelFile === "string" ? d.visionModelFile : null);
+                    setDualLoaded(Boolean(d.dualLoaded));
+                    setNeedsPagesBackend(false);
+                    setQuickBackendMsg(null);
+                  } else {
+                    setQuickBackendMsg("Saved URL, but /api/health did not return OK.");
+                  }
+                } catch {
+                  setQuickBackendMsg(
+                    `Saved ${saved}, but could not reach /api/health yet. Ensure the IGORA server is running.`,
+                  );
+                }
+              }}
+              className="mt-2 flex flex-wrap items-center gap-2"
+            >
+              <input
+                value={quickBackendUrl}
+                onChange={(e) => setQuickBackendUrl(e.target.value)}
+                placeholder="https://your-codespace-3000.app.github.dev or http://localhost:3000"
+                className="h-8 min-w-[240px] flex-1 rounded-md border border-amber-300 bg-white px-2.5 font-mono text-xs text-slate-900 focus:border-teal-600 focus:outline-none dark:border-amber-800 dark:bg-[#0B0F14] dark:text-slate-100"
+              />
+              <button
+                type="submit"
+                className="h-8 rounded-md bg-slate-900 px-3 text-xs font-medium text-white hover:bg-slate-800 dark:bg-teal-600 dark:hover:bg-teal-500"
+              >
+                Connect Backend
+              </button>
+              <button
+                type="button"
+                onClick={() => navigateTab("system")}
+                className="h-8 rounded-md border border-amber-300 px-2.5 text-xs font-medium hover:bg-amber-100/70 dark:border-amber-800 dark:hover:bg-amber-900/40"
+              >
+                External GGUF Settings
+              </button>
+            </form>
+            {quickBackendMsg && (
+              <p className="mt-1.5 text-[11px] font-medium text-amber-900 dark:text-amber-200">
+                {quickBackendMsg}
+              </p>
+            )}
+          </div>
+        )}
 
         {/* Inline reset confirmation banner */}
         {confirmReset && (

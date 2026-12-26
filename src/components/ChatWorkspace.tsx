@@ -45,7 +45,7 @@ import { createId, estimateTokens, formatBytes, formatClientFetchError, formatNu
 import { isSpeechRecognitionSupported, speakText, startDictation, stopSpeaking } from "../lib/speech";
 import { LocalLlmConnectionError, streamLocalLlmChat } from "../lib/localLlm";
 import { TerminalRunner } from "./TerminalRunner";
-import { apiUrl, assetUrl } from "../lib/apiBase";
+import { apiUrl, assetUrl, STATIC_PAGES_405_HELP } from "../lib/apiBase";
 
 const HERO_IMAGE = assetUrl("src/assets/images/igora_studio_canvas_1797681476270.jpg");
 
@@ -253,6 +253,9 @@ export function ChatWorkspace({
           headers: runHeaders,
           body: JSON.stringify({ command: cmd }),
         });
+        if (runRes.status === 405) {
+          throw new Error(STATIC_PAGES_405_HELP);
+        }
         const runData = await runRes.json();
         const sections = [
           `**Command:** \`${cmd}\` · **Exit:** \`${runData.exitCode ?? "err"}\` (${runData.durationMs ?? 0}ms)`,
@@ -437,6 +440,10 @@ export function ChatWorkspace({
           ),
         }));
         return;
+      }
+
+      if (response.status === 405) {
+        throw new Error(STATIC_PAGES_405_HELP);
       }
 
       if (!response.ok || !response.body) {

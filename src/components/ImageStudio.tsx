@@ -2,7 +2,7 @@ import React, { useRef, useState } from "react";
 import { Download, Image as ImageIcon, Trash2, Upload, X } from "lucide-react";
 import type { GeneratedImageItem } from "../types";
 import { createId, formatClientFetchError } from "../lib/storage";
-import { apiUrl } from "../lib/apiBase";
+import { apiUrl, STATIC_PAGES_405_HELP } from "../lib/apiBase";
 
 interface ImageStudioProps {
   images: GeneratedImageItem[];
@@ -66,6 +66,7 @@ export function ImageStudio({
             : undefined,
         }),
       });
+      if (res.status === 405) throw new Error(STATIC_PAGES_405_HELP);
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data?.error || "Image generation failed.");
