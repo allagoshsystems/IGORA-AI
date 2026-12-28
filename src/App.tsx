@@ -233,9 +233,12 @@ export default function App() {
     }
   }, [settings.theme]);
 
-  // Persist workspace state to localStorage with auto-clean fallback on image cache
+  // Persist workspace state to localStorage (debounced for chats/projects so streaming never stalls the UI)
   useEffect(() => {
-    safeWriteJson(STORAGE_KEYS.chats, chats);
+    const timer = window.setTimeout(() => {
+      safeWriteJson(STORAGE_KEYS.chats, chats);
+    }, 450);
+    return () => window.clearTimeout(timer);
   }, [chats]);
 
   useEffect(() => {
@@ -247,7 +250,10 @@ export default function App() {
   }, [emails]);
 
   useEffect(() => {
-    safeWriteJson(STORAGE_KEYS.projects, projects);
+    const timer = window.setTimeout(() => {
+      safeWriteJson(STORAGE_KEYS.projects, projects);
+    }, 450);
+    return () => window.clearTimeout(timer);
   }, [projects]);
 
   useEffect(() => {

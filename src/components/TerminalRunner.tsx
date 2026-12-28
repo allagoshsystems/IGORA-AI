@@ -21,14 +21,18 @@ interface TerminalEntry {
 
 interface TerminalRunnerProps {
   compact?: boolean;
+  subDir?: string;
   googleAccessToken?: string | null;
   googleUserEmail?: string | null;
+  onCommandCompleted?: () => void;
 }
 
 export function TerminalRunner({
   compact = false,
+  subDir,
   googleAccessToken,
   googleUserEmail,
+  onCommandCompleted,
 }: TerminalRunnerProps) {
   const [runtimes, setRuntimes] = useState<RuntimeInfo[]>([]);
   const [command, setCommand] = useState("");
@@ -88,7 +92,7 @@ export function TerminalRunner({
       const res = await fetch(apiUrl("/api/tools/run"), {
         method: "POST",
         headers,
-        body: JSON.stringify({ command: clean }),
+        body: JSON.stringify({ command: clean, subDir }),
       });
       if (res.status === 405) {
         throw new Error(STATIC_PAGES_405_HELP);
@@ -110,6 +114,7 @@ export function TerminalRunner({
           durationMs: Number(data.durationMs || 0),
         },
       ]);
+      onCommandCompleted?.();
       if (!cmdToRun) setCommand("");
     } catch (err) {
       setHistory((prev) => [

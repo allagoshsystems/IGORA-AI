@@ -1,38 +1,99 @@
+export type AgentToolKind =
+  | "run_terminal"
+  | "write_file"
+  | "read_file"
+  | "mkdir"
+  | "todo"
+  | "todo_done"
+  | "deploy_dev_server"
+  | "save_memory"
+  | "web_search";
+
 export interface ParsedAgentTools {
   visibleText: string;
   terminalCommands: string[];
   fileWrites: Array<{ path: string; content: string }>;
+  fileReads: string[];
+  foldersToCreate: string[];
+  todos: string[];
+  todosCompleted: string[];
   memorySaves: string[];
+  webSearches: string[];
+  deployRequested: boolean;
+  deployNote?: string;
 }
 
-const TOOL_OPEN_TAGS = ["<run_terminal>", "<write_file", "<save_memory>"];
-const MAX_TAG_LOOKAHEAD = 18;
+const TOOL_OPEN_TAGS = [
+  "<run_terminal>",
+  "<write_file",
+  "<read_file>",
+  "<mkdir>",
+  "<todo>",
+  "<todo_done>",
+  "<deploy_dev_server>",
+  "<deploy_dev_server/>",
+  "<save_memory>",
+  "<web_search>",
+];
+const MAX_TAG_LOOKAHEAD = 22;
+
+export function parseTodoItemsFromText(raw: string): string[] {
+  return String(raw || "")
+    .split(/\r?\n|\|/)
+    .map((line) =>
+      line
+        .replace(/^[-*•\d.)\[\]xX\s]+/, "")
+        .trim()
+        .slice(0, 90),
+    )
+    .filter((s) => s.length >= 2)
+    .slice(0, 8);
+}
 
 /**
  * Streams visible assistant prose cleanly while hiding inline tool tags
- * (<run_terminal>, <write_file>, <save_memory>) from the live bubble.
+ * (<run_terminal>, <write_file>, <read_file>, <mkdir>, <todo>, <todo_done>, <deploy_dev_server>, <save_memory>, <web_search>)
+ * from the live bubble and firing callbacks immediately as tags open and close.
  */
-export function createAgentToolStreamFilter(onVisibleDelta: (chunk: string) => void) {
+export function createAgentToolStreamFilter(
+  onVisibleDelta: (chunk: string) => void,
+  onToolStart?: (kind: AgentToolKind) => void,
+  onToolComplete?: (kind: AgentToolKind, innerText: string) => void,
+) {
   let rawAll = "";
   let pending = "";
-  let insideTag: null | "run_terminal" | "write_file" | "save_memory" = null;
+  let insideTag: null | AgentToolKind = null;
+  let activeTagBuffer = "";
 
-  const findNextOpenIndex = (buf: string): { idx: number; kind: "run_terminal" | "write_file" | "save_memory" } | null => {
+  const findNextOpenIndex = (buf: string): { idx: number; kind: AgentToolKind; selfClosingLen?: number } | null => {
+    const lower = buf.toLowerCase();
     let bestIdx = -1;
-    let bestKind: "run_terminal" | "write_file" | "save_memory" | null = null;
-    const checks: Array<{ needle: string; kind: "run_terminal" | "write_file" | "save_memory" }> = [
+    let bestKind: AgentToolKind | null = null;
+    let bestSelfClosingLen: number | undefined;
+    const checks: Array<{ needle: string; kind: AgentToolKind; selfClosing?: boolean }> = [
       { needle: "<run_terminal>", kind: "run_terminal" },
       { needle: "<write_file", kind: "write_file" },
+      { needle: "<read_file>", kind: "read_file" },
+      { needle: "<mkdir>", kind: "mkdir" },
+      { needle: "<todo>", kind: "todo" },
+      { needle: "<todo_done>", kind: "todo_done" },
+      { needle: "<deploy_dev_server/>", kind: "deploy_dev_server", selfClosing: true },
+      { needle: "<deploy_dev_server />", kind: "deploy_dev_server", selfClosing: true },
+      { needle: "<deploy_dev_server>", kind: "deploy_dev_server" },
       { needle: "<save_memory>", kind: "save_memory" },
+      { needle: "<web_search>", kind: "web_search" },
     ];
     for (const c of checks) {
-      const i = buf.toLowerCase().indexOf(c.needle);
+      const i = lower.indexOf(c.needle);
       if (i !== -1 && (bestIdx === -1 || i < bestIdx)) {
         bestIdx = i;
         bestKind = c.kind;
+        bestSelfClosingLen = c.selfClosing ? c.needle.length : undefined;
       }
     }
-    return bestIdx !== -1 && bestKind ? { idx: bestIdx, kind: bestKind } : null;
+    return bestIdx !== -1 && bestKind
+      ? { idx: bestIdx, kind: bestKind, selfClosingLen: bestSelfClosingLen }
+      : null;
   };
 
   const processBuffer = (flushEnd = false) => {
@@ -41,9 +102,24 @@ export function createAgentToolStreamFilter(onVisibleDelta: (chunk: string) => v
         const closeNeedle = `</${insideTag}>`;
         const closeIdx = pending.toLowerCase().indexOf(closeNeedle);
         if (closeIdx === -1) {
-          if (flushEnd) pending = "";
+          if (flushEnd) {
+            activeTagBuffer = "";
+            pending = "";
+          } else {
+            // Keep tail so closing tag split across chunks still matches
+            const keep = Math.max(0, pending.length - closeNeedle.length);
+            if (keep > 0) {
+              activeTagBuffer += pending.slice(0, keep);
+              pending = pending.slice(keep);
+            }
+          }
           return;
         }
+        const rawBlock = activeTagBuffer + pending.slice(0, closeIdx);
+        const gtIdx = rawBlock.indexOf(">");
+        const inner = gtIdx !== -1 ? rawBlock.slice(gtIdx + 1) : rawBlock;
+        onToolComplete?.(insideTag, inner);
+        activeTagBuffer = "";
         pending = pending.slice(closeIdx + closeNeedle.length);
         insideTag = null;
         continue;
@@ -54,7 +130,14 @@ export function createAgentToolStreamFilter(onVisibleDelta: (chunk: string) => v
         if (found.idx > 0) {
           onVisibleDelta(pending.slice(0, found.idx));
         }
+        onToolStart?.(found.kind);
+        if (found.selfClosingLen) {
+          onToolComplete?.(found.kind, "");
+          pending = pending.slice(found.idx + found.selfClosingLen);
+          continue;
+        }
         pending = pending.slice(found.idx);
+        activeTagBuffer = "";
         insideTag = found.kind;
         continue;
       }
@@ -101,9 +184,54 @@ export function createAgentToolStreamFilter(onVisibleDelta: (chunk: string) => v
 export function parseAgentToolCalls(raw: string): ParsedAgentTools {
   const terminalCommands: string[] = [];
   const fileWrites: Array<{ path: string; content: string }> = [];
+  const fileReads: string[] = [];
+  const foldersToCreate: string[] = [];
+  const todos: string[] = [];
+  const todosCompleted: string[] = [];
   const memorySaves: string[] = [];
+  const webSearches: string[] = [];
+  let deployRequested = false;
+  let deployNote: string | undefined;
 
   let visible = raw;
+
+  // Extract <todo>step 1 | step 2 | ...</todo>
+  visible = visible.replace(/<todo>([\s\S]*?)<\/todo>/gi, (_m, body: string) => {
+    for (const item of parseTodoItemsFromText(body)) {
+      if (!todos.includes(item)) todos.push(item);
+    }
+    return "";
+  });
+
+  // Extract <todo_done>...</todo_done>
+  visible = visible.replace(/<todo_done>([\s\S]*?)<\/todo_done>/gi, (_m, body: string) => {
+    for (const item of parseTodoItemsFromText(body)) {
+      if (!todosCompleted.includes(item)) todosCompleted.push(item);
+    }
+    return "";
+  });
+
+  // Extract <read_file>...</read_file>
+  visible = visible.replace(/<read_file>([\s\S]*?)<\/read_file>/gi, (_m, filePath: string) => {
+    const cleanPath = String(filePath || "")
+      .trim()
+      .replace(/^["'`]+|["'`]+$/g, "")
+      .split(/\r?\n/)[0]
+      ?.trim();
+    if (cleanPath && !fileReads.includes(cleanPath)) fileReads.push(cleanPath);
+    return "";
+  });
+
+  // Extract <mkdir>...</mkdir>
+  visible = visible.replace(/<mkdir>([\s\S]*?)<\/mkdir>/gi, (_m, dirPath: string) => {
+    const cleanDir = String(dirPath || "")
+      .trim()
+      .replace(/^["'`]+|["'`]+$/g, "")
+      .split(/\r?\n/)[0]
+      ?.trim();
+    if (cleanDir) foldersToCreate.push(cleanDir);
+    return "";
+  });
 
   // Extract <write_file path="...">...</write_file>
   visible = visible.replace(
@@ -128,6 +256,27 @@ export function parseAgentToolCalls(raw: string): ParsedAgentTools {
     return "";
   });
 
+  // Extract <web_search>...</web_search>
+  visible = visible.replace(/<web_search>([\s\S]*?)<\/web_search>/gi, (_m, query: string) => {
+    const cleanQuery = String(query || "")
+      .trim()
+      .replace(/^["'`]+|["'`]+$/g, "")
+      .replace(/\s+/g, " ")
+      .slice(0, 180);
+    if (cleanQuery) webSearches.push(cleanQuery);
+    return "";
+  });
+
+  // Extract <deploy_dev_server>...</deploy_dev_server> or <deploy_dev_server />
+  visible = visible.replace(
+    /<deploy_dev_server\s*\/>|<deploy_dev_server>([\s\S]*?)<\/deploy_dev_server>/gi,
+    (_m, note?: string) => {
+      deployRequested = true;
+      if (note && note.trim()) deployNote = note.trim().slice(0, 140);
+      return "";
+    },
+  );
+
   // Extract <save_memory>...</save_memory>
   visible = visible.replace(/<save_memory>([\s\S]*?)<\/save_memory>/gi, (_m, note: string) => {
     const clean = String(note || "").trim();
@@ -137,9 +286,16 @@ export function parseAgentToolCalls(raw: string): ParsedAgentTools {
 
   return {
     visibleText: visible.trim(),
-    terminalCommands: terminalCommands.slice(0, 3),
-    fileWrites: fileWrites.slice(0, 3),
+    terminalCommands: terminalCommands.slice(0, 4),
+    fileWrites: fileWrites.slice(0, 10),
+    fileReads: fileReads.slice(0, 6),
+    foldersToCreate: foldersToCreate.slice(0, 8),
+    todos: todos.slice(0, 8),
+    todosCompleted: todosCompleted.slice(0, 8),
     memorySaves: memorySaves.slice(0, 3),
+    webSearches: webSearches.slice(0, 2),
+    deployRequested,
+    deployNote,
   };
 }
 

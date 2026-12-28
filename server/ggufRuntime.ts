@@ -446,9 +446,17 @@ export async function listDownloadedModels(): Promise<LocalModelFile[]> {
   return models;
 }
 
+const PROTECTED_CORE_MODELS = new Set([
+  "Qwen3-1.7B-Q4_K_M.gguf",
+  "SmolVLM2-500M-Video-Instruct-Q8_0.gguf",
+]);
+
 export async function deleteDownloadedModel(fileName: string): Promise<void> {
   const target = resolveSafeModelPath(fileName);
   const safeName = path.basename(target);
+  if (PROTECTED_CORE_MODELS.has(safeName)) {
+    throw new Error(`Built-in GGUF model "${safeName}" is protected and cannot be deleted.`);
+  }
   if (loadedModelFile === safeName) {
     await unloadGgufModel("primary");
   }
@@ -568,19 +576,19 @@ async function spawnLlamaSlot(params: {
     "--port",
     String(params.port),
     "-np",
-    "1",
+    params.mmprojPath ? "1" : "2",
     "-c",
-    params.mmprojPath ? "1536" : "2560",
+    params.mmprojPath ? "1536" : "4096",
     "-ctk",
-    "q8_0",
+    params.mmprojPath ? "q8_0" : "q4_0",
     "-ctv",
-    "q8_0",
+    params.mmprojPath ? "q8_0" : "q4_0",
     "-fa",
     "on",
     "-b",
-    params.mmprojPath ? "128" : "256",
+    params.mmprojPath ? "128" : "512",
     "-ub",
-    params.mmprojPath ? "64" : "128",
+    params.mmprojPath ? "64" : "256",
     "-t",
     threads,
     "--no-warmup",
@@ -729,9 +737,17 @@ export async function loadGgufModel(
   await ensureLlamaServerBinary();
   const mmprojPath = findMatchingMmproj(safeName);
 
-  // Vision models with mmproj load into the dedicated Vision slot (port 8092) so BOTH Qwen3 + SmolVLM2 stay warm simultaneously!
+  // Vision models with mmproj load into the dedicated Vision slot (port 8092).
+  // On hosts with >= 950 MB free RAM, BOTH Qwen3 + SmolVLM2 stay warm simultaneously;
+  // on tighter 4 GB containers, we gracefully unload primary first so RAM stays safe.
   if (mmprojPath) {
     await unloadVisionModel();
+    if (serverProc) {
+      const preMem = await getSystemMemoryInfo();
+      if (preMem.availableRamBytes < 950_000_000) {
+        await unloadGgufModel("primary");
+      }
+    }
     try {
       return await spawnLlamaSlot({
         slot: "vision",
@@ -757,6 +773,12 @@ export async function loadGgufModel(
   }
 
   await unloadGgufModel("primary");
+  if (visionProc) {
+    const preMem = await getSystemMemoryInfo();
+    if (preMem.availableRamBytes < 950_000_000) {
+      await unloadVisionModel();
+    }
+  }
   try {
     return await spawnLlamaSlot({
       slot: "primary",
@@ -1082,17 +1104,102 @@ export async function ensureVisionModelForMedia(): Promise<{ switched: boolean; 
   const visionModel = models.find((m) => m.hasVision && m.fitsInRam);
   if (!visionModel) {
     throw new Error(
-      "No vision GGUF model is installed. Open Local GGUF & System and download SmolVLM2 500M Video & Image Vision (521 MB).",
+      "Vision GGUF model (SmolVLM2 500M) is still auto-provisioning on the server. Retry in a few seconds.",
     );
   }
   await loadGgufModel(visionModel.fileName);
   return { switched: true, modelFile: visionModel.fileName };
 }
 
+export async function ensurePrimaryModelReady(): Promise<{ switched: boolean; modelFile: string } | null> {
+  if (serverStatus === "running" && loadedModelFile) {
+    return { switched: false, modelFile: loadedModelFile };
+  }
+  const models = await listDownloadedModels();
+  const primary =
+    models.find((m) => m.fitsInRam && /qwen3-1\.7b/i.test(m.fileName)) ||
+    models.find((m) => m.fitsInRam && !m.hasVision) ||
+    models.find((m) => m.fitsInRam);
+  if (!primary) return null;
+  await loadGgufModel(primary.fileName);
+  return { switched: true, modelFile: primary.fileName };
+}
+
+async function ensureDefaultModelDownloaded(spec: CuratedModelSpec): Promise<boolean> {
+  try {
+    await ensureDirs();
+    const destPath = resolveSafeModelPath(spec.fileName);
+    if (!fs.existsSync(destPath)) {
+      downloadState = {
+        active: true,
+        fileName: spec.fileName,
+        sourceUrl: spec.downloadUrl,
+        downloadedBytes: 0,
+        totalBytes: spec.sizeBytes,
+        status: "downloading",
+        message: `Auto-downloading ${spec.name}...`,
+      };
+      const ac = new AbortController();
+      await downloadSingleGgufFile(
+        normalizeModelSourceUrl(spec.downloadUrl),
+        destPath,
+        spec.fileName,
+        ac.signal,
+        true,
+      );
+    }
+
+    if (spec.mmprojUrl && spec.mmprojFileName) {
+      const mmprojDest = path.join(MMPROJ_DIR, sanitizeModelFileName(spec.mmprojFileName));
+      if (!fs.existsSync(mmprojDest)) {
+        const ac = new AbortController();
+        downloadState.message = `Auto-downloading ${spec.mmprojFileName}...`;
+        await downloadSingleGgufFile(
+          normalizeModelSourceUrl(spec.mmprojUrl),
+          mmprojDest,
+          spec.mmprojFileName,
+          ac.signal,
+          false,
+        );
+      }
+    }
+
+    if (downloadState.active) {
+      downloadState = {
+        ...downloadState,
+        active: false,
+        status: "done",
+        message: `${spec.fileName} ready.`,
+      };
+    }
+    return fs.existsSync(destPath);
+  } catch (err) {
+    downloadState = {
+      ...downloadState,
+      active: false,
+      status: "error",
+      message: (err as Error)?.message || `Auto-download failed for ${spec.fileName}.`,
+    };
+    return false;
+  }
+}
+
 export async function autoLoadFirstDownloadedModel(): Promise<void> {
   if (serverStatus === "running" || serverStatus === "starting") return;
   await killStaleLlamaServer();
-  const models = await listDownloadedModels();
+  await ensureLlamaServerBinary();
+
+  // Auto-provision BOTH core GGUF models automatically in code if missing (zero manual clicking required):
+  //   1) Qwen3 1.7B (Thinking + 119 Languages + Coding)
+  //   2) SmolVLM2 500M Video & Image Vision (+ mmproj)
+  const qwenSpec = CURATED_MODELS.find((m) => m.id === "qwen3-1.7b");
+  const visionSpec = CURATED_MODELS.find((m) => m.id === "smolvlm2-500m-video");
+
+  if (qwenSpec) {
+    await ensureDefaultModelDownloaded(qwenSpec);
+  }
+
+  let models = await listDownloadedModels();
 
   // 1. Load primary Thinking/Multilingual/Coding GGUF (Qwen3-1.7B) with optimized q8_0 KV cache
   const preferredPrimary =
@@ -1104,14 +1211,19 @@ export async function autoLoadFirstDownloadedModel(): Promise<void> {
     await loadGgufModel(preferredPrimary.fileName);
   }
 
-  // 2. Also warm-load dedicated Vision & Video GGUF (SmolVLM2 + mmproj) simultaneously on port 8092
-  //    when container has >= 850 MB real free RAM headroom (prevents OOM on 4 GiB tmpfs containers)
+  // 2. Ensure SmolVLM2 500M Vision + mmproj is also downloaded automatically, and warm-load it
+  //    on port 8092 when container has >= 700 MB real free RAM headroom
+  if (visionSpec) {
+    await ensureDefaultModelDownloaded(visionSpec);
+    models = await listDownloadedModels();
+  }
+
   const preferredVision = models.find(
     (m) => m.hasVision && m.fitsInRam && m.fileName !== preferredPrimary?.fileName,
   );
   if (preferredVision) {
     const postMem = await getSystemMemoryInfo();
-    if (postMem.availableRamBytes >= 850_000_000) {
+    if (postMem.availableRamBytes >= 1_150_000_000) {
       try {
         await loadGgufModel(preferredVision.fileName);
       } catch (err) {
@@ -1119,7 +1231,7 @@ export async function autoLoadFirstDownloadedModel(): Promise<void> {
         visionLastError = (err as Error)?.message || "Vision model deferred until media upload.";
       }
     } else {
-      visionLastError = "Vision model ready on demand to keep memory headroom optimal.";
+      visionLastError = "Vision model pre-downloaded and ready on demand.";
     }
   }
 }
@@ -1130,6 +1242,7 @@ export async function callLocalCompletion(params: {
   maxTokens?: number;
   temperature?: number;
   thinkingMode?: boolean;
+  idSlot?: number;
   jsonSchema?: Record<string, unknown>;
 }): Promise<{ content: string; thinking: string }> {
   if (!isLocalServerRunning()) {
@@ -1143,6 +1256,8 @@ export async function callLocalCompletion(params: {
   const body: Record<string, unknown> = {
     model: loadedModelFile,
     stream: false,
+    cache_prompt: true,
+    id_slot: params.idSlot ?? 1,
     temperature: params.temperature ?? 0.55,
     max_tokens: params.maxTokens ?? 1800,
     chat_template_kwargs: { enable_thinking: enableThinking },
@@ -1197,6 +1312,7 @@ export async function streamLocalCompletion(params: {
   target?: "primary" | "vision";
   maxTokens?: number;
   temperature?: number;
+  idSlot?: number;
   onDelta: (text: string) => void;
   onThinking?: (text: string) => void;
   signal?: AbortSignal;
@@ -1216,18 +1332,26 @@ export async function streamLocalCompletion(params: {
   const targetModel = useVisionSlot ? loadedVisionModelFile : loadedModelFile;
   const enableThinking = Boolean(params.thinkingMode) && !useVisionSlot && !loadedModelHasVision;
 
+  const reqBody: Record<string, unknown> = {
+    model: targetModel,
+    stream: true,
+    cache_prompt: true,
+    temperature: params.temperature ?? (enableThinking ? 0.55 : 0.65),
+    top_p: 0.9,
+    min_p: 0.05,
+    max_tokens: params.maxTokens ?? 2048,
+    chat_template_kwargs: { enable_thinking: enableThinking },
+    messages: params.messages,
+  };
+  if (!useVisionSlot) {
+    reqBody.id_slot = params.idSlot ?? 0;
+  }
+
   const res = await fetch(`${targetUrl}/v1/chat/completions`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     signal: params.signal,
-    body: JSON.stringify({
-      model: targetModel,
-      stream: true,
-      temperature: params.temperature ?? (enableThinking ? 0.55 : 0.65),
-      max_tokens: params.maxTokens ?? 2048,
-      chat_template_kwargs: { enable_thinking: enableThinking },
-      messages: params.messages,
-    }),
+    body: JSON.stringify(reqBody),
   });
 
   if (!res.ok || !res.body) {

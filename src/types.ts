@@ -16,6 +16,7 @@ export type TtsVoice = "Kore" | "Puck" | "Charon" | "Fenrir" | "Zephyr";
 export interface SourceCitation {
   url: string;
   title?: string;
+  domain?: string;
 }
 
 export interface AttachmentPreview {
@@ -48,18 +49,38 @@ export interface LibraryEntry {
   updatedAt: number;
 }
 
+export interface AgentTodoItem {
+  id: string;
+  title: string;
+  status: "pending" | "in_progress" | "done" | "failed";
+}
+
+export interface AgentActivityItem {
+  id: string;
+  kind: "read_file" | "write_file" | "edit_file" | "mkdir" | "web_search" | "run_terminal" | "deploy";
+  label: string;
+  detail?: string;
+  targetPath?: string;
+  status: "running" | "done" | "error";
+  sources?: SourceCitation[];
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
   text: string;
   thinking?: string;
   statusText?: string;
+  todos?: AgentTodoItem[];
+  activities?: AgentActivityItem[];
   toolRuns?: ToolRunRecord[];
   savedMemories?: string[];
   timestamp: number;
   tokens: number;
   attachments?: Array<{ name: string; mimeType: string; size: number }>;
   sources?: SourceCitation[];
+  webSearchQueries?: string[];
+  activeSearchQuery?: string;
   engineUsed?: string;
   isError?: boolean;
   needsModelLoad?: boolean;
@@ -98,6 +119,21 @@ export interface EmailDraft {
   createdAt: number;
 }
 
+export interface WorkspaceTreeNode {
+  name: string;
+  path: string;
+  type: "folder" | "file";
+  size?: number;
+  children?: WorkspaceTreeNode[];
+}
+
+export interface BuilderActionRecord {
+  id: string;
+  kind: "mkdir" | "write_file" | "deploy";
+  path: string;
+  detail?: string;
+}
+
 export interface BuilderChatTurn {
   id: string;
   role: "user" | "assistant";
@@ -105,6 +141,14 @@ export interface BuilderChatTurn {
   thinking?: string;
   statusText?: string;
   kind?: "chat" | "build";
+  todos?: AgentTodoItem[];
+  activities?: AgentActivityItem[];
+  actions?: BuilderActionRecord[];
+  toolRuns?: ToolRunRecord[];
+  sources?: SourceCitation[];
+  webSearchQueries?: string[];
+  activeSearchQuery?: string;
+  deployedUrl?: string;
   timestamp: number;
   isError?: boolean;
 }

@@ -17,6 +17,7 @@ import {
   MicOff,
   Paperclip,
   Plus,
+  Search,
   Square,
   Terminal,
   Trash2,
@@ -29,6 +30,8 @@ import {
 } from "lucide-react";
 import { MAX_CHAT_TOKENS } from "../types";
 import type {
+  AgentActivityItem,
+  AgentTodoItem,
   AttachmentPreview,
   ChatMessage,
   ChatSession,
@@ -45,6 +48,7 @@ import { createId, estimateTokens, formatBytes, formatClientFetchError, formatNu
 import { isSpeechRecognitionSupported, speakText, startDictation, stopSpeaking } from "../lib/speech";
 import { LocalLlmConnectionError, streamLocalLlmChat } from "../lib/localLlm";
 import { TerminalRunner } from "./TerminalRunner";
+import { AgentActivityCard } from "./AgentActivityCard";
 import { apiUrl, assetUrl, STATIC_PAGES_405_HELP } from "../lib/apiBase";
 
 const HERO_IMAGE = assetUrl("src/assets/images/igora_studio_canvas_1797681476270.jpg");
@@ -86,6 +90,55 @@ function isSafeHref(href?: string): boolean {
   return /^https?:\/\//i.test(href) || /^mailto:/i.test(href);
 }
 
+function getSourceDomain(url: string, explicitDomain?: string): string {
+  if (explicitDomain) return explicitDomain.replace(/^www\./i, "");
+  try {
+    return new URL(url).hostname.replace(/^www\./i, "");
+  } catch {
+    return url;
+  }
+}
+
+function SourceFavicon({
+  url,
+  domain,
+  size = 16,
+  className = "",
+}: {
+  url: string;
+  domain?: string;
+  size?: number;
+  className?: string;
+}) {
+  const [failed, setFailed] = useState(false);
+  const host = getSourceDomain(url, domain);
+  const faviconUrl = `https://www.google.com/s2/favicons?domain=${encodeURIComponent(host)}&sz=32`;
+
+  if (failed || !host) {
+    return (
+      <span
+        className={`inline-flex shrink-0 items-center justify-center rounded-full bg-slate-200 text-slate-600 dark:bg-slate-700 dark:text-slate-300 ${className}`}
+        style={{ width: size, height: size }}
+      >
+        <Globe className="h-2.5 w-2.5" />
+      </span>
+    );
+  }
+
+  return (
+    <img
+      src={faviconUrl}
+      alt={host}
+      width={size}
+      height={size}
+      loading="lazy"
+      onError={() => setFailed(true)}
+      className={`shrink-0 rounded-full bg-white object-contain ring-1 ring-slate-200 dark:bg-slate-900 dark:ring-slate-700 ${className}`}
+      style={{ width: size, height: size }}
+    />
+  );
+}
+
 export function ChatWorkspace({
   chat,
   parentChat,
@@ -106,7 +159,6 @@ export function ChatWorkspace({
 }: ChatWorkspaceProps) {
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<AttachmentPreview[]>([]);
-  const [useWebSearch, setUseWebSearch] = useState(false);
   const [isStreaming, setIsStreaming] = useState(false);
   const [showMemory, setShowMemory] = useState(false);
   const [showTerminal, setShowTerminal] = useState(false);
@@ -120,13 +172,6 @@ export function ChatWorkspace({
   const [isDictating, setIsDictating] = useState(false);
   const [heroImgFailed, setHeroImgFailed] = useState(false);
   const [uiNotice, setUiNotice] = useState<string | null>(null);
-  const [quickDlStatus, setQuickDlStatus] = useState<{
-    active: boolean;
-    message: string;
-    downloadedBytes: number;
-    totalBytes: number;
-    done: boolean;
-  } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
@@ -324,7 +369,7 @@ export function ChatWorkspace({
       role: "assistant",
       text: "",
       thinking: "",
-      statusText: useWebSearch ? "Searching the live web..." : undefined,
+      statusText: undefined,
       timestamp: Date.now(),
       tokens: 0,
       engineUsed: activeEngine === "local" ? settings.localLlm.modelName || "Local GGUF" : "IGORA Cloud",
@@ -414,7 +459,6 @@ export function ChatWorkspace({
           memories: activeMemories,
           speedMode: settings.speedMode,
           thinkingMode: settings.thinkingMode,
-          useWebSearch,
           workspaceContext: workspaceContext
             ? `${workspaceContext.source}: ${workspaceContext.title}\n\n${workspaceContext.content}`
             : undefined,
@@ -456,11 +500,42 @@ export function ChatWorkspace({
       let streamedText = "";
       let streamedThinking = "";
       let toolRuns: ToolRunRecord[] = [];
+      let activities: AgentActivityItem[] = [];
+      let todos: AgentTodoItem[] = [];
       let savedMemNotes: string[] = [];
       let resolvedEngine = placeholderAssistant.engineUsed;
       let sources: SourceCitation[] = [];
+      let webSearchQueries: string[] = [];
       let errorMsg: string | null = null;
       let outputTokens = 0;
+      let flushTimer: number | null = null;
+      let pendingStatusText: string | undefined;
+
+      const flushStreamNow = () => {
+        if (flushTimer !== null) {
+          window.clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        onUpdateChat(chat.id, (prev) => ({
+          ...prev,
+          updatedAt: Date.now(),
+          messages: prev.messages.map((m) =>
+            m.id === assistantMsgId
+              ? {
+                  ...m,
+                  text: streamedText,
+                  thinking: streamedThinking || undefined,
+                  statusText: streamedText ? undefined : pendingStatusText,
+                }
+              : m,
+          ),
+        }));
+      };
+
+      const scheduleStreamFlush = () => {
+        if (flushTimer !== null) return;
+        flushTimer = window.setTimeout(flushStreamNow, 35);
+      };
 
       while (true) {
         const { done, value } = await reader.read();
@@ -475,10 +550,72 @@ export function ChatWorkspace({
           try {
             const payload = JSON.parse(line.slice(5).trim());
             if (payload.type === "status" && typeof payload.message === "string") {
+              pendingStatusText = payload.message;
               onUpdateChat(chat.id, (prev) => ({
                 ...prev,
                 messages: prev.messages.map((m) =>
                   m.id === assistantMsgId ? { ...m, statusText: payload.message } : m,
+                ),
+              }));
+            } else if (payload.type === "todos" && Array.isArray(payload.todos)) {
+              todos = payload.todos as AgentTodoItem[];
+              onUpdateChat(chat.id, (prev) => ({
+                ...prev,
+                updatedAt: Date.now(),
+                messages: prev.messages.map((m) =>
+                  m.id === assistantMsgId ? { ...m, todos } : m,
+                ),
+              }));
+            } else if (payload.type === "activity" && payload.activity) {
+              const nextAct = payload.activity as AgentActivityItem;
+              const existingIdx = activities.findIndex((a) => a.id === nextAct.id);
+              activities =
+                existingIdx === -1
+                  ? [...activities, nextAct]
+                  : activities.map((a, i) => (i === existingIdx ? nextAct : a));
+              onUpdateChat(chat.id, (prev) => ({
+                ...prev,
+                updatedAt: Date.now(),
+                messages: prev.messages.map((m) =>
+                  m.id === assistantMsgId ? { ...m, activities } : m,
+                ),
+              }));
+            } else if (payload.type === "web_search_start" && typeof payload.query === "string") {
+              const q = payload.query.trim();
+              if (q && !webSearchQueries.includes(q)) {
+                webSearchQueries = [...webSearchQueries, q];
+              }
+              pendingStatusText = `Wait a minute, let me check "${q}"...`;
+              onUpdateChat(chat.id, (prev) => ({
+                ...prev,
+                updatedAt: Date.now(),
+                messages: prev.messages.map((m) =>
+                  m.id === assistantMsgId
+                    ? {
+                        ...m,
+                        activeSearchQuery: q,
+                        webSearchQueries,
+                        statusText: pendingStatusText,
+                      }
+                    : m,
+                ),
+              }));
+            } else if (payload.type === "web_sources" && Array.isArray(payload.sources)) {
+              sources = payload.sources as SourceCitation[];
+              pendingStatusText = "Reviewing sources...";
+              onUpdateChat(chat.id, (prev) => ({
+                ...prev,
+                updatedAt: Date.now(),
+                messages: prev.messages.map((m) =>
+                  m.id === assistantMsgId
+                    ? {
+                        ...m,
+                        sources,
+                        activeSearchQuery: undefined,
+                        webSearchQueries,
+                        statusText: pendingStatusText,
+                      }
+                    : m,
                 ),
               }));
             } else if (payload.type === "meta" && typeof payload.engineUsed === "string") {
@@ -511,28 +648,21 @@ export function ChatWorkspace({
               }));
             } else if (payload.type === "thinking" && typeof payload.text === "string") {
               streamedThinking += payload.text;
-              onUpdateChat(chat.id, (prev) => ({
-                ...prev,
-                updatedAt: Date.now(),
-                messages: prev.messages.map((m) =>
-                  m.id === assistantMsgId
-                    ? { ...m, thinking: streamedThinking, statusText: "Thinking..." }
-                    : m,
-                ),
-              }));
+              pendingStatusText = "Thinking...";
+              scheduleStreamFlush();
             } else if (payload.type === "delta" && typeof payload.text === "string") {
               streamedText += payload.text;
-              onUpdateChat(chat.id, (prev) => ({
-                ...prev,
-                updatedAt: Date.now(),
-                messages: prev.messages.map((m) =>
-                  m.id === assistantMsgId
-                    ? { ...m, text: streamedText, statusText: undefined }
-                    : m,
-                ),
-              }));
+              scheduleStreamFlush();
             } else if (payload.type === "done") {
-              sources = Array.isArray(payload.sources) ? payload.sources : [];
+              if (Array.isArray(payload.sources) && payload.sources.length > 0) {
+                sources = payload.sources;
+              }
+              if (Array.isArray(payload.activities) && payload.activities.length > 0) {
+                activities = payload.activities as AgentActivityItem[];
+              }
+              if (Array.isArray(payload.todos) && payload.todos.length > 0) {
+                todos = payload.todos as AgentTodoItem[];
+              }
               if (typeof payload.engineUsed === "string") resolvedEngine = payload.engineUsed;
               outputTokens =
                 Number(payload.estimatedOutputTokens) ||
@@ -544,6 +674,11 @@ export function ChatWorkspace({
             // ignore malformed event fragment
           }
         }
+      }
+
+      if (flushTimer !== null) {
+        window.clearTimeout(flushTimer);
+        flushTimer = null;
       }
 
       if (errorMsg) {
@@ -568,7 +703,11 @@ export function ChatWorkspace({
                   ...m,
                   text: streamedText || "No response text returned.",
                   thinking: streamedThinking || undefined,
+                  todos: todos.length > 0 ? todos : undefined,
+                  activities: activities.length > 0 ? activities : undefined,
                   statusText: undefined,
+                  activeSearchQuery: undefined,
+                  webSearchQueries: webSearchQueries.length > 0 ? webSearchQueries : undefined,
                   engineUsed: resolvedEngine,
                   sources,
                   tokens: finalTokens,
@@ -926,7 +1065,13 @@ export function ChatWorkspace({
 
                     {msg.role === "user" ? (
                       <p className="whitespace-pre-wrap text-[15px] leading-relaxed">{msg.text}</p>
-                    ) : msg.text || msg.thinking || (msg.toolRuns && msg.toolRuns.length > 0) ? (
+                    ) : msg.text ||
+                      msg.thinking ||
+                      msg.activeSearchQuery ||
+                      (msg.todos && msg.todos.length > 0) ||
+                      (msg.activities && msg.activities.length > 0) ||
+                      (msg.webSearchQueries && msg.webSearchQueries.length > 0) ||
+                      (msg.toolRuns && msg.toolRuns.length > 0) ? (
                       <div>
                         {msg.thinking && (
                           <div className="mb-2.5 rounded-lg border border-slate-200/80 bg-slate-50 px-3 py-2 dark:border-slate-800 dark:bg-[#0B0F14]">
@@ -953,6 +1098,54 @@ export function ChatWorkspace({
                             )}
                           </div>
                         )}
+
+                        {/* Live Agent Tasks Checklist & Activity Timeline (Read, Search, Edit, Run) */}
+                        <AgentActivityCard
+                          todos={msg.todos}
+                          activities={msg.activities}
+                        />
+
+                        {/* Live Autonomous Agent Web Check Indicator */}
+                        {msg.activeSearchQuery && !(msg.activities && msg.activities.some((a) => a.kind === "web_search")) && (
+                          <div className="mb-2.5 flex items-center gap-2 rounded-lg border border-teal-200/80 bg-teal-50/70 px-3 py-2 text-xs text-teal-900 dark:border-teal-900/50 dark:bg-teal-950/30 dark:text-teal-200">
+                            <Search className="h-3.5 w-3.5 shrink-0 animate-pulse text-teal-600 dark:text-teal-400" />
+                            <span className="truncate">
+                              Wait a minute, let me check{" "}
+                              <span className="font-medium">&ldquo;{msg.activeSearchQuery}&rdquo;</span>...
+                            </span>
+                          </div>
+                        )}
+
+                        {/* Compact Checked-the-Web Summary Bar with Stacked Site Icons */}
+                        {!msg.activeSearchQuery &&
+                          msg.webSearchQueries &&
+                          msg.webSearchQueries.length > 0 && (
+                            <div className="mb-2.5 flex flex-wrap items-center gap-2 rounded-lg border border-slate-200/80 bg-slate-50/80 px-3 py-1.5 text-xs text-slate-600 dark:border-slate-800 dark:bg-[#0B0F14] dark:text-slate-300">
+                              {msg.sources && msg.sources.length > 0 ? (
+                                <span className="flex items-center -space-x-1.5">
+                                  {msg.sources.slice(0, 5).map((src) => (
+                                    <SourceFavicon
+                                      key={src.url}
+                                      url={src.url}
+                                      domain={src.domain}
+                                      size={16}
+                                    />
+                                  ))}
+                                </span>
+                              ) : (
+                                <Globe className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                              )}
+                              <span className="font-medium text-slate-800 dark:text-slate-200">
+                                Checked the web
+                              </span>
+                              <span className="truncate text-slate-500 dark:text-slate-400">
+                                {msg.webSearchQueries.join(" · ")}
+                                {msg.sources && msg.sources.length > 0
+                                  ? ` (${msg.sources.length} source${msg.sources.length === 1 ? "" : "s"})`
+                                  : ""}
+                              </span>
+                            </div>
+                          )}
 
                         {/* Autonomous ChatGPT-style Terminal Execution Cards */}
                         {msg.toolRuns && msg.toolRuns.length > 0 && (
@@ -1034,66 +1227,16 @@ export function ChatWorkspace({
                         {msg.isError && (
                           <div className="mt-3 flex flex-col gap-2.5 border-t border-red-200 pt-3 dark:border-red-900/50">
                             {msg.needsModelLoad && (
-                              <div className="flex flex-wrap gap-2">
-                                <button
-                                  disabled={Boolean(quickDlStatus?.active)}
-                                  onClick={async () => {
-                                    setQuickDlStatus({
-                                      active: true,
-                                      message: "Loading Qwen3 1.7B (Thinking + 119 Languages)...",
-                                      downloadedBytes: 0,
-                                      totalBytes: 1_107_000_000,
-                                      done: false,
-                                    });
-                                    await fetch(apiUrl("/api/local/download"), {
-                                      method: "POST",
-                                      headers: { "Content-Type": "application/json" },
-                                      body: JSON.stringify({
-                                        url: "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf",
-                                        fileName: "Qwen3-1.7B-Q4_K_M.gguf",
-                                        autoLoad: true,
-                                      }),
-                                    });
-                                    const poll = window.setInterval(async () => {
-                                      const stRes = await fetch(apiUrl("/api/local/status"));
-                                      const st = await stRes.json();
-                                      const dl = st.download;
-                                      setQuickDlStatus({
-                                        active: Boolean(dl?.active) || st.serverStatus === "starting",
-                                        message: dl?.message || st.serverStatus,
-                                        downloadedBytes: dl?.downloadedBytes || 0,
-                                        totalBytes: dl?.totalBytes || 0,
-                                        done: Boolean(st.loadedModelFile),
-                                      });
-                                      if (!dl?.active && st.serverStatus !== "starting") {
-                                        window.clearInterval(poll);
-                                      }
-                                    }, 1000);
-                                  }}
-                                  className="rounded-md bg-teal-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-700 disabled:opacity-50"
-                                >
-                                  Download &amp; Load Qwen3 1.7B (Thinking · 1.1 GB)
-                                </button>
+                              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                                <span>
+                                  Built-in Qwen3 1.7B &amp; SmolVLM2 500M GGUF models are pre-installed and auto-loading on the server. Retry in a few seconds.
+                                </span>
                                 <button
                                   onClick={() => onNavigateTab("system")}
                                   className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
                                 >
-                                  Open Local GGUF Hub
+                                  Check Runtime Status
                                 </button>
-                              </div>
-                            )}
-
-                            {quickDlStatus && (
-                              <div className="rounded-md border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
-                                <div className="flex items-center justify-between gap-2">
-                                  <span>{quickDlStatus.message}</span>
-                                  <span className="font-mono tabular-nums">
-                                    {formatBytes(quickDlStatus.downloadedBytes)}
-                                    {quickDlStatus.totalBytes > 0
-                                      ? ` / ${formatBytes(quickDlStatus.totalBytes)}`
-                                      : ""}
-                                  </span>
-                                </div>
                               </div>
                             )}
 
@@ -1144,24 +1287,42 @@ export function ChatWorkspace({
 
                     {msg.sources && msg.sources.length > 0 && (
                       <div className="mt-3 border-t border-slate-200 pt-2.5 dark:border-slate-800">
-                        <div className="mb-1.5 text-xs font-medium text-slate-500 dark:text-slate-400">
-                          Sources
+                        <div className="mb-2 flex items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
+                          <span className="flex items-center -space-x-1">
+                            {msg.sources.slice(0, 4).map((src) => (
+                              <SourceFavicon
+                                key={`stack-${src.url}`}
+                                url={src.url}
+                                domain={src.domain}
+                                size={15}
+                              />
+                            ))}
+                          </span>
+                          <span>Sources ({msg.sources.length})</span>
                         </div>
-                        <div className="flex flex-wrap gap-x-4 gap-y-1.5">
-                          {msg.sources.map((src) => (
-                            <a
-                              key={src.url}
-                              href={src.url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 text-xs text-teal-700 hover:underline dark:text-teal-400"
-                            >
-                              <span className="max-w-[220px] truncate">
-                                {src.title || src.url}
-                              </span>
-                              <ExternalLink className="h-3 w-3 shrink-0" />
-                            </a>
-                          ))}
+                        <div className="flex flex-wrap gap-2">
+                          {msg.sources.map((src) => {
+                            const host = getSourceDomain(src.url, src.domain);
+                            return (
+                              <a
+                                key={src.url}
+                                href={src.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title={src.title || src.url}
+                                className="inline-flex max-w-[260px] items-center gap-2 rounded-lg border border-slate-200 bg-slate-50/90 px-2.5 py-1.5 text-xs text-slate-800 transition-colors hover:border-teal-400 hover:bg-teal-50/60 dark:border-slate-700/80 dark:bg-slate-900/70 dark:text-slate-200 dark:hover:border-teal-600 dark:hover:bg-teal-950/30"
+                              >
+                                <SourceFavicon url={src.url} domain={src.domain} size={16} />
+                                <span className="min-w-0 truncate font-medium">
+                                  {src.title || host}
+                                </span>
+                                <span className="shrink-0 text-[10px] text-slate-500 dark:text-slate-400">
+                                  {host}
+                                </span>
+                                <ExternalLink className="h-3 w-3 shrink-0 text-slate-400" />
+                              </a>
+                            );
+                          })}
                         </div>
                       </div>
                     )}
@@ -1315,18 +1476,6 @@ export function ChatWorkspace({
                   >
                     <Brain className="h-3.5 w-3.5" />
                     <span className="hidden sm:inline">Thinking</span>
-                  </button>
-                  <button
-                    onClick={() => setUseWebSearch((v) => !v)}
-                    title="Live Web Search (works in Local GGUF with zero API key)"
-                    className={`inline-flex h-8 items-center gap-1.5 rounded-md px-2 text-xs font-medium whitespace-nowrap ${
-                      useWebSearch
-                        ? "bg-teal-600/15 text-teal-800 dark:bg-teal-500/20 dark:text-teal-300"
-                        : "text-slate-600 hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-                    }`}
-                  >
-                    <Globe className="h-3.5 w-3.5" />
-                    <span className="hidden sm:inline">Web Search</span>
                   </button>
                   <button
                     onClick={handleDictateToggle}

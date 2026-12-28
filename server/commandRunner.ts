@@ -201,7 +201,10 @@ export async function listSandboxFiles(): Promise<Array<{ name: string; isDir: b
   return list.sort((a, b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name));
 }
 
-export async function writeSandboxFile(fileName: string, content: string): Promise<string> {
+export async function writeSandboxFile(
+  fileName: string,
+  content: string,
+): Promise<{ name: string; created: boolean; bytes: number }> {
   await ensureSandboxDir();
   const safeBase = path.basename(fileName.trim()).replace(/[^A-Za-z0-9._-]/g, "_");
   if (!safeBase || safeBase.startsWith(".")) {
@@ -211,8 +214,38 @@ export async function writeSandboxFile(fileName: string, content: string): Promi
   if (!dest.startsWith(SANDBOX_ROOT + path.sep)) {
     throw new Error("Invalid sandbox destination path.");
   }
-  await fsp.writeFile(dest, content.slice(0, 200_000), "utf8");
-  return safeBase;
+  const existed = fs.existsSync(dest);
+  const safeContent = content.slice(0, 200_000);
+  await fsp.writeFile(dest, safeContent, "utf8");
+  return { name: safeBase, created: !existed, bytes: Buffer.byteLength(safeContent, "utf8") };
+}
+
+export async function readSandboxFile(
+  relPath: string,
+): Promise<{ path: string; content: string; size: number }> {
+  await ensureSandboxDir();
+  const cleaned = String(relPath || "")
+    .replace(/\\/g, "/")
+    .replace(/^\/+/, "")
+    .trim();
+  if (!cleaned || cleaned.includes("..") || cleaned.includes("\0") || cleaned.startsWith(".")) {
+    throw new Error("Invalid sandbox file path.");
+  }
+  const dest = path.resolve(SANDBOX_ROOT, cleaned);
+  if (!dest.startsWith(SANDBOX_ROOT + path.sep)) {
+    throw new Error("Path must remain strictly inside .igora-sandbox.");
+  }
+  const stat = await fsp.stat(dest).catch(() => null);
+  if (!stat || !stat.isFile()) {
+    throw new Error(`File "${cleaned}" not found in .igora-sandbox.`);
+  }
+  const realRoot = fs.realpathSync(SANDBOX_ROOT);
+  const realFile = fs.realpathSync(dest);
+  if (!realFile.startsWith(realRoot + path.sep)) {
+    throw new Error("Symlink escape blocked.");
+  }
+  const content = await fsp.readFile(realFile, "utf8");
+  return { path: cleaned, content: content.slice(0, 24_000), size: stat.size };
 }
 
 export async function executeSandboxCommand(

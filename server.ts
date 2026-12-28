@@ -12,6 +12,7 @@ import {
   callLocalCompletion,
   cancelModelDownload,
   deleteDownloadedModel,
+  ensurePrimaryModelReady,
   ensureVisionModelForMedia,
   getGgufRuntimeStatus,
   getLoadedModelName,
@@ -31,6 +32,7 @@ import {
   detectInstalledRuntimes,
   executeSandboxCommand,
   listSandboxFiles,
+  readSandboxFile,
   writeSandboxFile,
 } from "./server/commandRunner";
 import {
@@ -44,7 +46,19 @@ import {
   extractCleanHtmlDocument,
   extractExplicitRememberRequest,
   isConversationalBuilderMessage,
+  parseTodoItemsFromText,
 } from "./server/agentTools";
+import {
+  buildProjectContextSummary,
+  createProjectFolder,
+  deleteProjectEntry,
+  ensureProjectWorkspace,
+  listProjectTree,
+  readProjectFile,
+  resolvePreviewAsset,
+  sanitizeProjectId,
+  writeProjectFile,
+} from "./server/builderWorkspace";
 
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === "production";
@@ -432,6 +446,12 @@ function isAllowedCorsOrigin(origin: string): boolean {
       return true;
     }
     if (
+      parsed.protocol === "https:" &&
+      (parsed.hostname.endsWith(".workers.dev") || parsed.hostname.endsWith(".pages.dev"))
+    ) {
+      return true;
+    }
+    if (
       (parsed.protocol === "http:" || parsed.protocol === "https:") &&
       (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1")
     ) {
@@ -676,7 +696,7 @@ app.delete("/api/local/models/:fileName", async (req: Request, res: Response) =>
 });
 
 app.post("/api/local/chat/stream", async (req: Request, res: Response) => {
-  const { messages, attachments, memories, thinkingMode, useWebSearch, workspaceContext } = req.body ?? {};
+  const { messages, attachments, memories, thinkingMode, workspaceContext } = req.body ?? {};
 
   if (!Array.isArray(messages) || messages.length === 0) {
     res.status(400).json({ error: "Conversation messages are required." });
@@ -698,12 +718,24 @@ app.post("/api/local/chat/stream", async (req: Request, res: Response) => {
   });
 
   if (!isLocalServerRunning() && !hasVisualMedia) {
-    res.status(409).json({
-      code: "NO_LOCAL_MODEL_LOADED",
-      error:
-        "No local GGUF model is loaded yet. Load Qwen3 1.7B or download a Hugging Face model below.",
-    });
-    return;
+    try {
+      const reloaded = await ensurePrimaryModelReady();
+      if (!reloaded) {
+        res.status(409).json({
+          code: "NO_LOCAL_MODEL_LOADED",
+          error:
+            "Built-in Qwen3 1.7B GGUF model is still auto-provisioning on startup. Retry in a few seconds.",
+        });
+        return;
+      }
+    } catch {
+      res.status(409).json({
+        code: "NO_LOCAL_MODEL_LOADED",
+        error:
+          "Built-in Qwen3 1.7B GGUF model is still loading on the server. Retry in a few seconds.",
+      });
+      return;
+    }
   }
 
   res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
@@ -766,22 +798,14 @@ app.post("/api/local/chat/stream", async (req: Request, res: Response) => {
       }
     }
 
-    // Live zero-API-key Web Search for Local GGUF
-    let sources: Array<{ url: string; title?: string }> = [];
-    let webContextBlock = "";
+    // Agent-initiated live web search sources (strictly decided by the agent itself — zero blind message search)
+    const sources: Array<{ url: string; title?: string; domain?: string }> = [];
+    const seenSourceUrls = new Set<string>();
     const latestUserText =
       typeof messages[messages.length - 1]?.text === "string"
         ? messages[messages.length - 1].text.trim()
         : "";
-
-    if (useWebSearch && latestUserText) {
-      sendEvent({ type: "status", message: "Searching the live web..." });
-      const results = await searchWebFree(latestUserText, 5);
-      if (results.length > 0) {
-        webContextBlock = formatWebResultsForPrompt(latestUserText, results);
-        sources = results.map((r) => ({ url: r.url, title: r.title }));
-      }
-    }
+    const todayIso = new Date().toISOString().slice(0, 10);
 
     // Auto-persist explicit "remember / save to library" user directives immediately
     const savedMemorySet = new Set<string>();
@@ -807,30 +831,154 @@ app.post("/api/local/chat/stream", async (req: Request, res: Response) => {
         ? `Connected Google Workspace Context:\n${workspaceContext.trim().slice(0, 16000)}`
         : "";
 
-    const googleShellNote = googleAuth.googleAccessToken
-      ? `Google Workspace is CONNECTED (${googleAuth.googleUserEmail || "authenticated"}). You can run read-only Google shell commands like <run_terminal>gws drive ls</run_terminal>, <run_terminal>gws gmail ls</run_terminal>, <run_terminal>gws docs read DOC_ID</run_terminal>, <run_terminal>gws sheets info SHEET_ID</run_terminal>, or <run_terminal>gcloud auth list</run_terminal>.`
-      : `Google Workspace is currently signed out (you can still run <run_terminal>gcloud info</run_terminal>).`;
+    sendEvent({ type: "meta", engineUsed: activeModelLabel });
 
-    const agentToolsGuide = !hasVisualMedia
-      ? `AGENTIC TERMINAL & MEMORY TOOLS (use autonomously whenever running code, calculating, checking files, inspecting data, or querying Google Workspace helps answer accurately):
-- Run a command in .igora-sandbox/ (supports python3, node, npm, npx, ls, cat, grep, find, git, ffmpeg, gws, gcloud):
-  <run_terminal>python3 -c "print(2**10)"</run_terminal>
-- Create or save a script/data file inside .igora-sandbox/:
-  <write_file path="script.py">print("hello")</write_file>
-- Permanently remember a user preference, library, API detail, or dataset note across future chats:
-  <save_memory>User uses Tailwind CSS v4 and PostgreSQL for analytics</save_memory>
-${googleShellNote}
-Rules for tools: Only emit <run_terminal> or <write_file> when actually needed (never for simple greetings). When emitting <run_terminal> or <write_file>, output ONLY the XML tag first without guessing or repeating the answer beforehand; wait for [Terminal Output], then explain the real result clearly without repeating the XML tag.`
+    // Autonomous Agent Self-Check (runs on isolated idSlot: 1 so Slot 0 conversation KV cache stays hot!)
+    let initialWebContextBlock = "";
+    const activities: Array<{
+      id: string;
+      kind: "read_file" | "write_file" | "edit_file" | "mkdir" | "web_search" | "run_terminal" | "deploy";
+      label: string;
+      detail?: string;
+      targetPath?: string;
+      status: "running" | "done" | "error";
+      sources?: Array<{ url: string; title?: string; domain?: string }>;
+    }> = [];
+    let todos: Array<{
+      id: string;
+      title: string;
+      status: "pending" | "in_progress" | "done" | "failed";
+    }> = [];
+
+    const upsertActivity = (item: (typeof activities)[number]) => {
+      const idx = activities.findIndex((a) => a.id === item.id);
+      if (idx === -1) {
+        activities.push(item);
+      } else {
+        activities[idx] = item;
+      }
+      sendEvent({ type: "activity", activity: item });
+    };
+
+    const emitTodos = () => {
+      if (todos.length > 0) {
+        sendEvent({ type: "todos", todos: todos.map((t) => ({ ...t })) });
+      }
+    };
+
+    if (!hasVisualMedia && latestUserText) {
+      try {
+        const recentTurnsText = messages
+          .slice(-3)
+          .map((m: any) => `${m?.role === "assistant" ? "A" : "U"}: ${String(m?.text || "").slice(0, 220)}`)
+          .join("\n");
+        const decisionRes = await callLocalCompletion({
+          systemPrompt: `Date:${todayIso}. Need live web search? true ONLY for current news, weather, live prices, latest versions, recent events; false for greetings, thanks, math, coding, explanations, timeless facts. JSON {need_search,query}.`,
+          userPrompt: recentTurnsText,
+          maxTokens: 32,
+          temperature: 0,
+          thinkingMode: false,
+          idSlot: 1,
+          jsonSchema: {
+            type: "object",
+            properties: {
+              need_search: { type: "boolean" },
+              query: { type: "string" },
+            },
+            required: ["need_search", "query"],
+            additionalProperties: false,
+          },
+        });
+        const parsedDecision = JSON.parse(decisionRes.content || "{}") as {
+          need_search?: boolean;
+          query?: string;
+        };
+        const decidedQuery =
+          parsedDecision.need_search && typeof parsedDecision.query === "string"
+            ? parsedDecision.query.trim().slice(0, 160)
+            : "";
+
+        if (parsedDecision.need_search && decidedQuery) {
+          const searchActId = `act_web_${Date.now()}`;
+          upsertActivity({
+            id: searchActId,
+            kind: "web_search",
+            label: `Searching web "${decidedQuery}"`,
+            detail: "Wait a minute, let me check...",
+            status: "running",
+          });
+          sendEvent({ type: "web_search_start", query: decidedQuery });
+          sendEvent({
+            type: "status",
+            message: `Wait a minute, let me check "${decidedQuery}"...`,
+          });
+          const results = await searchWebFree(decidedQuery, 5);
+          if (results.length > 0) {
+            for (const r of results) {
+              if (!seenSourceUrls.has(r.url)) {
+                seenSourceUrls.add(r.url);
+                let domain = "";
+                try {
+                  domain = new URL(r.url).hostname.replace(/^www\./i, "");
+                } catch {
+                  domain = "";
+                }
+                sources.push({ url: r.url, title: r.title, domain });
+              }
+            }
+            upsertActivity({
+              id: searchActId,
+              kind: "web_search",
+              label: `Searched web "${decidedQuery}"`,
+              detail: `${sources.length} source${sources.length === 1 ? "" : "s"}`,
+              status: "done",
+              sources: [...sources],
+            });
+            sendEvent({ type: "web_sources", query: decidedQuery, sources });
+            initialWebContextBlock =
+              `Live web check for "${decidedQuery}" (${todayIso}). Use these verified results directly:\n` +
+              formatWebResultsForPrompt(decidedQuery, results);
+          } else {
+            upsertActivity({
+              id: searchActId,
+              kind: "web_search",
+              label: `Searched web "${decidedQuery}"`,
+              detail: "No results",
+              status: "done",
+            });
+            sendEvent({ type: "web_sources", query: decidedQuery, sources });
+          }
+        }
+      } catch {
+        // Non-fatal: proceed directly with agent's own knowledge
+      }
+    }
+
+    const googleShellNote = googleAuth.googleAccessToken
+      ? `Google Workspace CONNECTED (${googleAuth.googleUserEmail || "user"}). Commands: <run_terminal>gws drive ls</run_terminal>, <run_terminal>gws gmail ls</run_terminal>, <run_terminal>gcloud auth list</run_terminal>.`
       : "";
 
-    const extraSystem = [agentToolsGuide, libraryBlock, webContextBlock, wsBlock]
+    const agentToolsGuide = !hasVisualMedia
+      ? `Date: ${todayIso}. Keep thinking brief (1-2 short sentences) so replies start fast.
+Tools (emit XML ONLY when needed):
+- Read sandbox file: <read_file>file.txt</read_file>
+- Write/edit sandbox file: <write_file path="file.py">code</write_file>
+- Run terminal (.igora-sandbox: python3, node, npm, ls, cat, grep, git, gws, gcloud): <run_terminal>cmd</run_terminal>
+- Extra web check: <web_search>query</web_search>
+- Plan multi-step checklist (optional for complex tasks): <todo>Step 1 | Step 2 | Step 3</todo>
+- Remember fact: <save_memory>fact</save_memory>
+${googleShellNote}
+If no tool is needed, answer directly with zero XML tags.`
+      : "";
+
+    const extraSystem = [agentToolsGuide, libraryBlock, initialWebContextBlock, wsBlock]
       .filter(Boolean)
       .join("\n\n");
     const systemInstruction = buildSystemInstruction(memories, extraSystem || undefined);
 
-    const historyMessages: LocalChatMessage[] = messages.slice(-28).map((m: any) => ({
+    const historyMessages: LocalChatMessage[] = messages.slice(-16).map((m: any) => ({
       role: (m?.role === "assistant" ? "assistant" : "user") as "user" | "assistant",
-      content: typeof m?.text === "string" ? m.text.slice(0, 32000) : "",
+      content: typeof m?.text === "string" ? m.text.slice(0, 16000) : "",
     }));
 
     if (historyMessages.length > 0 && (imageParts.length > 0 || textAttachmentParts.length > 0)) {
@@ -853,8 +1001,6 @@ Rules for tools: Only emit <run_terminal> or <write_file> when actually needed (
         0,
       );
 
-    sendEvent({ type: "meta", engineUsed: activeModelLabel });
-
     if (hasVisualMedia) {
       const result = await streamLocalCompletion({
         messages: [{ role: "system", content: systemInstruction }, ...historyMessages],
@@ -867,6 +1013,8 @@ Rules for tools: Only emit <run_terminal> or <write_file> when actually needed (
       sendEvent({
         type: "done",
         sources,
+        activities,
+        todos,
         engineUsed: activeModelLabel,
         estimatedInputTokens: Math.ceil(promptCharCount / 4),
         estimatedOutputTokens: estimateTokens(result.content),
@@ -875,7 +1023,7 @@ Rules for tools: Only emit <run_terminal> or <write_file> when actually needed (
       return;
     }
 
-    // Autonomous ChatGPT-style Agentic Terminal & Memory Loop (up to 3 steps)
+    // Autonomous ChatGPT-style Agentic Loop (File Read/Edit, Web Search, Terminal, Todos & Memory)
     const convo: LocalChatMessage[] = [
       { role: "system", content: systemInstruction },
       ...historyMessages,
@@ -884,17 +1032,63 @@ Rules for tools: Only emit <run_terminal> or <write_file> when actually needed (
 
     for (let step = 0; step < 3; step++) {
       let stepStreamedAnyVisible = false;
-      const filter = createAgentToolStreamFilter((visibleChunk) => {
-        if (visibleChunk) {
-          stepStreamedAnyVisible = true;
-          sendEvent({ type: "delta", text: visibleChunk });
-        }
-      });
+      const filter = createAgentToolStreamFilter(
+        (visibleChunk) => {
+          if (visibleChunk) {
+            stepStreamedAnyVisible = true;
+            sendEvent({ type: "delta", text: visibleChunk });
+          }
+        },
+        (toolKind) => {
+          if (toolKind === "web_search") {
+            sendEvent({ type: "status", message: "Wait a minute, let me check the web..." });
+          } else if (toolKind === "read_file") {
+            sendEvent({ type: "status", message: "Reading file..." });
+          } else if (toolKind === "write_file") {
+            sendEvent({ type: "status", message: "Editing file..." });
+          } else if (toolKind === "run_terminal") {
+            sendEvent({ type: "status", message: "Running terminal command..." });
+          } else if (toolKind === "todo") {
+            sendEvent({ type: "status", message: "Planning steps..." });
+          }
+        },
+        (toolKind, innerText) => {
+          if (toolKind === "todo") {
+            const parsedSteps = parseTodoItemsFromText(innerText);
+            if (parsedSteps.length > 0) {
+              todos = parsedSteps.map((title, idx) => ({
+                id: `todo_${idx}_${Date.now()}`,
+                title,
+                status: idx === 0 ? "in_progress" : "pending",
+              }));
+              emitTodos();
+            }
+          } else if (toolKind === "todo_done" && todos.length > 0) {
+            const doneNames = parseTodoItemsFromText(innerText).map((s) => s.toLowerCase());
+            let changed = false;
+            for (const item of todos) {
+              if (doneNames.some((d) => item.title.toLowerCase().includes(d) || d.includes(item.title.toLowerCase()))) {
+                item.status = "done";
+                changed = true;
+              }
+            }
+            if (changed) {
+              const nextPending = todos.find((t) => t.status === "pending");
+              if (nextPending && !todos.some((t) => t.status === "in_progress")) {
+                nextPending.status = "in_progress";
+              }
+              emitTodos();
+            }
+          }
+        },
+      );
 
       const turnResult = await streamLocalCompletion({
         messages: convo,
         thinkingMode: Boolean(thinkingMode),
         target: "primary",
+        idSlot: 0,
+        maxTokens: 1600,
         signal: controller.signal,
         onThinking: (thought) => sendEvent({ type: "thinking", text: thought }),
         onDelta: (chunk) => filter.push(chunk),
@@ -919,42 +1113,161 @@ Rules for tools: Only emit <run_terminal> or <write_file> when actually needed (
         }
       }
 
-      const hasActions = parsed.fileWrites.length > 0 || parsed.terminalCommands.length > 0;
+      const hasActions =
+        parsed.fileReads.length > 0 ||
+        parsed.fileWrites.length > 0 ||
+        parsed.terminalCommands.length > 0 ||
+        parsed.webSearches.length > 0;
       if (!hasActions || step === 2) {
         break;
       }
 
       const observationLines: string[] = [];
 
-      // Execute file writes first so commands can run them immediately
-      for (const fw of parsed.fileWrites) {
+      // 1. Read sandbox files (<read_file>)
+      for (const readPath of parsed.fileReads) {
+        const actId = `act_read_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+        upsertActivity({
+          id: actId,
+          kind: "read_file",
+          label: `Reading ${readPath}`,
+          targetPath: readPath,
+          status: "running",
+        });
         try {
-          const savedName = await writeSandboxFile(fw.path, fw.content);
-          sendEvent({ type: "status", message: `Saved ${savedName} in .igora-sandbox/` });
+          const fileData = await readSandboxFile(readPath);
+          upsertActivity({
+            id: actId,
+            kind: "read_file",
+            label: `Read ${fileData.path}`,
+            detail: `${fileData.size} B`,
+            targetPath: fileData.path,
+            status: "done",
+          });
+          observationLines.push(`[File Content: ${fileData.path}]\n${fileData.content.slice(0, 4000)}`);
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : "Could not read file.";
+          upsertActivity({
+            id: actId,
+            kind: "read_file",
+            label: `Read ${readPath}`,
+            detail: errMsg,
+            targetPath: readPath,
+            status: "error",
+          });
+          observationLines.push(`[File Read Error] ${readPath}: ${errMsg}`);
+        }
+      }
+
+      // 2. Execute agent-initiated web searches (<web_search>)
+      for (const query of parsed.webSearches) {
+        const actId = `act_web_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+        upsertActivity({
+          id: actId,
+          kind: "web_search",
+          label: `Searching web "${query}"`,
+          detail: "Wait a minute, let me check...",
+          status: "running",
+        });
+        sendEvent({ type: "web_search_start", query });
+        sendEvent({ type: "status", message: `Wait a minute, let me check "${query}"...` });
+        const results = await searchWebFree(query, 5);
+        if (results.length > 0) {
+          for (const r of results) {
+            if (!seenSourceUrls.has(r.url)) {
+              seenSourceUrls.add(r.url);
+              let domain = "";
+              try {
+                domain = new URL(r.url).hostname.replace(/^www\./i, "");
+              } catch {
+                domain = "";
+              }
+              sources.push({ url: r.url, title: r.title, domain });
+            }
+          }
+          upsertActivity({
+            id: actId,
+            kind: "web_search",
+            label: `Searched web "${query}"`,
+            detail: `${sources.length} source${sources.length === 1 ? "" : "s"}`,
+            status: "done",
+            sources: [...sources],
+          });
+          sendEvent({ type: "web_sources", query, sources });
+          observationLines.push(formatWebResultsForPrompt(query, results));
+        } else {
+          upsertActivity({
+            id: actId,
+            kind: "web_search",
+            label: `Searched web "${query}"`,
+            detail: "No results",
+            status: "done",
+          });
+          sendEvent({ type: "web_sources", query, sources });
+          observationLines.push(`[Web Search Results for "${query}"] No live results were returned.`);
+        }
+      }
+
+      // 3. Execute file writes/edits (<write_file>)
+      for (const fw of parsed.fileWrites) {
+        const actId = `act_write_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+        try {
+          const saved = await writeSandboxFile(fw.path, fw.content);
+          upsertActivity({
+            id: actId,
+            kind: saved.created ? "write_file" : "edit_file",
+            label: saved.created ? `Created ${saved.name}` : `Edited ${saved.name}`,
+            detail: `${saved.bytes} B`,
+            targetPath: saved.name,
+            status: "done",
+          });
+          sendEvent({ type: "status", message: `${saved.created ? "Created" : "Edited"} ${saved.name}` });
           sendEvent({
             type: "tool_run",
             toolRun: {
               id: `run_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-              command: `write ${savedName}`,
+              command: `write ${saved.name}`,
               ok: true,
               exitCode: 0,
-              stdout: `Wrote ${fw.content.length} bytes to .igora-sandbox/${savedName}`,
+              stdout: `Wrote ${saved.bytes} bytes to .igora-sandbox/${saved.name}`,
               stderr: "",
               durationMs: 2,
               cwd: ".igora-sandbox",
             },
           });
-          observationLines.push(`[File Written] .igora-sandbox/${savedName} (${fw.content.length} bytes)`);
+          observationLines.push(`[File ${saved.created ? "Created" : "Edited"}] .igora-sandbox/${saved.name} (${saved.bytes} bytes)`);
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : "Could not write file.";
+          upsertActivity({
+            id: actId,
+            kind: "write_file",
+            label: `Edit ${fw.path}`,
+            detail: errMsg,
+            targetPath: fw.path,
+            status: "error",
+          });
           observationLines.push(`[File Write Error] ${fw.path}: ${errMsg}`);
         }
       }
 
-      // Execute terminal commands safely
+      // 4. Execute terminal commands safely (<run_terminal>)
       for (const cmd of parsed.terminalCommands) {
-        sendEvent({ type: "status", message: `Running terminal: ${cmd}` });
+        const actId = `act_cmd_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+        upsertActivity({
+          id: actId,
+          kind: "run_terminal",
+          label: `Running ${cmd}`,
+          status: "running",
+        });
+        sendEvent({ type: "status", message: `Running: ${cmd}` });
         const execResult = await executeSandboxCommand(cmd, undefined, googleAuth);
+        upsertActivity({
+          id: actId,
+          kind: "run_terminal",
+          label: `Ran ${execResult.command}`,
+          detail: execResult.ok ? `exit 0 · ${execResult.durationMs}ms` : `exit ${execResult.exitCode ?? "err"}`,
+          status: execResult.ok ? "done" : "error",
+        });
         sendEvent({
           type: "tool_run",
           toolRun: {
@@ -971,8 +1284,8 @@ Rules for tools: Only emit <run_terminal> or <write_file> when actually needed (
         });
         const outSummary = [
           `$ ${execResult.command} (exit ${execResult.exitCode ?? "err"})`,
-          execResult.stdout ? `STDOUT:\n${execResult.stdout.slice(0, 4000)}` : "",
-          execResult.stderr ? `STDERR:\n${execResult.stderr.slice(0, 2000)}` : "",
+          execResult.stdout ? `STDOUT:\n${execResult.stdout.slice(0, 3000)}` : "",
+          execResult.stderr ? `STDERR:\n${execResult.stderr.slice(0, 1500)}` : "",
           execResult.error ? `ERROR: ${execResult.error}` : "",
         ]
           .filter(Boolean)
@@ -980,21 +1293,54 @@ Rules for tools: Only emit <run_terminal> or <write_file> when actually needed (
         observationLines.push(outSummary);
       }
 
+      // Advance todo checklist progress after completing a tool step
+      if (todos.length > 0) {
+        const activeIdx = todos.findIndex((t) => t.status === "in_progress");
+        if (activeIdx !== -1) {
+          todos[activeIdx].status = "done";
+          if (activeIdx + 1 < todos.length) {
+            todos[activeIdx + 1].status = "in_progress";
+          }
+          emitTodos();
+        }
+      }
+
       if (stepStreamedAnyVisible) {
         sendEvent({ type: "delta", text: "\n\n" });
       }
-      sendEvent({ type: "status", message: "Analyzing terminal output..." });
+      sendEvent({
+        type: "status",
+        message:
+          parsed.webSearches.length > 0
+            ? "Reviewing web sources..."
+            : parsed.fileReads.length > 0
+              ? "Reviewing file contents..."
+              : "Analyzing results...",
+      });
 
       convo.push({ role: "assistant", content: turnResult.content });
+      const observationHeader =
+        parsed.webSearches.length > 0 && parsed.terminalCommands.length === 0
+          ? "[Web Search Results]"
+          : parsed.fileReads.length > 0
+            ? "[File & Tool Results]"
+            : "[Tool Output]";
       convo.push({
         role: "user",
-        content: `[Terminal Output]\n${observationLines.join("\n\n")}\n\nNow provide your clear final answer using these real results. Do not repeat XML tags.`,
+        content: `${observationHeader}\n${observationLines.join("\n\n")}\n\nProvide your clear, accurate final answer using these verified results. Do not repeat XML tags.`,
       });
+    }
+
+    if (todos.length > 0) {
+      todos = todos.map((t) => (t.status === "failed" ? t : { ...t, status: "done" }));
+      emitTodos();
     }
 
     sendEvent({
       type: "done",
       sources,
+      activities,
+      todos,
       engineUsed: activeModelLabel,
       estimatedInputTokens: Math.ceil(promptCharCount / 4),
       estimatedOutputTokens: Math.max(1, Math.ceil(totalGeneratedChars / 4)),
@@ -1014,7 +1360,7 @@ Rules for tools: Only emit <run_terminal> or <write_file> when actually needed (
 // ==================== CLOUD CHAT STREAM (OPTIONAL) ====================
 
 app.post("/api/chat/stream", async (req: Request, res: Response) => {
-  const { messages, attachments, memories, speedMode, useWebSearch } = req.body ?? {};
+  const { messages, attachments, memories, speedMode } = req.body ?? {};
 
   if (!Array.isArray(messages) || messages.length === 0) {
     res.status(400).json({ error: "Conversation messages are required." });
@@ -1113,7 +1459,7 @@ app.post("/api/chat/stream", async (req: Request, res: Response) => {
       input: inputPayload,
       system_instruction: systemInstruction,
       generation_config: { thinking_level: thinkingLevel },
-      tools: useWebSearch ? [{ type: "google_search" }] : undefined,
+      tools: [{ type: "google_search" }],
       stream: true,
       store: false,
     });
@@ -1296,21 +1642,158 @@ app.post("/api/email", async (req: Request, res: Response) => {
   }
 });
 
-// ==================== LIVE APP BUILDER (STREAMING CHAT + FOLLOW-UPS + PRO BUILD) ====================
+// ==================== MULTI-FILE BUILDER WORKSPACE & LIVE DEV SERVER ====================
+
+app.get("/api/builder/projects/:projectId/tree", async (req: Request, res: Response) => {
+  try {
+    const projectId = sanitizeProjectId(String(req.params.projectId || "default_app"));
+    const tree = await listProjectTree(projectId);
+    res.json({
+      projectId,
+      tree,
+      previewUrl: `/sandbox-preview/${encodeURIComponent(projectId)}/`,
+    });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error)?.message || "Could not load project files." });
+  }
+});
+
+app.get("/api/builder/projects/:projectId/file", async (req: Request, res: Response) => {
+  try {
+    const projectId = sanitizeProjectId(String(req.params.projectId || "default_app"));
+    const relPath = typeof req.query.path === "string" ? req.query.path : "";
+    const file = await readProjectFile(projectId, relPath);
+    res.json(file);
+  } catch (err) {
+    res.status(404).json({ error: (err as Error)?.message || "Could not read project file." });
+  }
+});
+
+app.post("/api/builder/projects/:projectId/file", async (req: Request, res: Response) => {
+  try {
+    const projectId = sanitizeProjectId(String(req.params.projectId || "default_app"));
+    const { path: relPath, content } = req.body ?? {};
+    if (typeof relPath !== "string" || !relPath.trim()) {
+      res.status(400).json({ error: "File path is required." });
+      return;
+    }
+    const saved = await writeProjectFile(projectId, relPath, typeof content === "string" ? content : "");
+    const tree = await listProjectTree(projectId);
+    res.json({
+      ok: true,
+      ...saved,
+      tree,
+      previewUrl: `/sandbox-preview/${encodeURIComponent(projectId)}/`,
+    });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error)?.message || "Could not save project file." });
+  }
+});
+
+app.post("/api/builder/projects/:projectId/folder", async (req: Request, res: Response) => {
+  try {
+    const projectId = sanitizeProjectId(String(req.params.projectId || "default_app"));
+    const { path: relPath } = req.body ?? {};
+    if (typeof relPath !== "string" || !relPath.trim()) {
+      res.status(400).json({ error: "Folder path is required." });
+      return;
+    }
+    const created = await createProjectFolder(projectId, relPath);
+    const tree = await listProjectTree(projectId);
+    res.json({ ok: true, path: created, tree });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error)?.message || "Could not create folder." });
+  }
+});
+
+app.delete("/api/builder/projects/:projectId/entry", async (req: Request, res: Response) => {
+  try {
+    const projectId = sanitizeProjectId(String(req.params.projectId || "default_app"));
+    const relPath = typeof req.query.path === "string" ? req.query.path : "";
+    const removed = await deleteProjectEntry(projectId, relPath);
+    const tree = await listProjectTree(projectId);
+    res.json({ ok: true, path: removed, tree });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error)?.message || "Could not delete entry." });
+  }
+});
+
+app.post("/api/builder/projects/:projectId/run", async (req: Request, res: Response) => {
+  try {
+    const projectId = sanitizeProjectId(String(req.params.projectId || "default_app"));
+    await ensureProjectWorkspace(projectId);
+    const { command } = req.body ?? {};
+    if (typeof command !== "string" || !command.trim()) {
+      res.status(400).json({ error: "Enter a command to execute." });
+      return;
+    }
+    const googleAuth = extractGoogleHeaderAuth(req);
+    const result = await executeSandboxCommand(command, `apps/${projectId}`, googleAuth);
+    const tree = await listProjectTree(projectId);
+    res.status(result.ok ? 200 : 400).json({ ...result, tree });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error)?.message || "Could not execute project command." });
+  }
+});
+
+// Real HTTP Live Dev Server serving multi-file project workspaces safely
+app.get("/sandbox-preview/:projectId", async (req: Request, res: Response) => {
+  const projectId = sanitizeProjectId(String(req.params.projectId || "default_app"));
+  await ensureProjectWorkspace(projectId);
+  if (!req.originalUrl.split("?")[0].endsWith("/")) {
+    const query = req.originalUrl.includes("?") ? req.originalUrl.slice(req.originalUrl.indexOf("?")) : "";
+    res.redirect(302, `/sandbox-preview/${encodeURIComponent(projectId)}/${query}`);
+    return;
+  }
+  const asset = resolvePreviewAsset(projectId, "index.html");
+  if (!asset) {
+    res.status(404).type("text/plain").send("index.html not found in project workspace.");
+    return;
+  }
+  res.setHeader("Cache-Control", "no-store, must-revalidate");
+  res.setHeader("Content-Type", asset.contentType);
+  res.sendFile(asset.filePath);
+});
+
+app.get("/sandbox-preview/:projectId/*", async (req: Request, res: Response) => {
+  const projectId = sanitizeProjectId(String(req.params.projectId || "default_app"));
+  await ensureProjectWorkspace(projectId);
+  const wildcard = typeof req.params[0] === "string" ? req.params[0] : "index.html";
+  const asset = resolvePreviewAsset(projectId, wildcard || "index.html");
+  if (!asset) {
+    res.status(404).type("text/plain").send("File not found in project workspace.");
+    return;
+  }
+  res.setHeader("Cache-Control", "no-store, must-revalidate");
+  res.setHeader("Content-Type", asset.contentType);
+  res.sendFile(asset.filePath);
+});
+
+// ==================== LIVE APP BUILDER (AUTONOMOUS MULTI-FILE + COMMANDS + DEPLOY + WEB LOGIC) ====================
 
 app.post("/api/code/stream", async (req: Request, res: Response) => {
-  const { prompt, history, currentCode, engineMode, thinkingMode, useWebSearch, memories } =
+  const { projectId: rawProjectId, prompt, history, currentCode, engineMode, thinkingMode, memories } =
     req.body ?? {};
   const safePrompt = typeof prompt === "string" ? prompt.trim().slice(0, 8000) : "";
   const safeCode = typeof currentCode === "string" ? currentCode.slice(0, 80000) : "";
+  const projectId = sanitizeProjectId(typeof rawProjectId === "string" ? rawProjectId : "default_app");
+  const previewUrl = `/sandbox-preview/${encodeURIComponent(projectId)}/`;
+  const googleAuth = extractGoogleHeaderAuth(req);
 
   if (!safePrompt) {
     res.status(400).json({ error: "Enter a message or describe the app change you want to build." });
     return;
   }
 
-  const hasExistingCode = safeCode.trim().length > 100;
-  const isChatOnly = isConversationalBuilderMessage(safePrompt, hasExistingCode);
+  await ensureProjectWorkspace(projectId, safeCode || undefined);
+  const projectSnapshot = await buildProjectContextSummary(projectId);
+  const hasExistingCode =
+    safeCode.trim().length > 100 || projectSnapshot.indexHtml.trim().length > 100;
+  const isChatOnly =
+    isConversationalBuilderMessage(safePrompt, hasExistingCode) &&
+    !/\b(folder|directory|mkdir|file|run|command|terminal|npm|node|python|deploy|server)\b/i.test(
+      safePrompt,
+    );
 
   res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
   res.setHeader("Cache-Control", "no-cache, no-transform");
@@ -1337,28 +1820,122 @@ app.post("/api/code/stream", async (req: Request, res: Response) => {
           }))
       : [];
 
-    // 1) CONVERSATIONAL FOLLOW-UP MODE (e.g. "thank you", "explain this", "what did you change?")
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const sources: Array<{ url: string; title?: string; domain?: string }> = [];
+    const seenSourceUrls = new Set<string>();
+    const activities: Array<{
+      id: string;
+      kind: "read_file" | "write_file" | "edit_file" | "mkdir" | "web_search" | "run_terminal" | "deploy";
+      label: string;
+      detail?: string;
+      targetPath?: string;
+      status: "running" | "done" | "error";
+      sources?: Array<{ url: string; title?: string; domain?: string }>;
+    }> = [];
+    let todos: Array<{
+      id: string;
+      title: string;
+      status: "pending" | "in_progress" | "done" | "failed";
+    }> = [];
+
+    const upsertActivity = (item: (typeof activities)[number]) => {
+      const idx = activities.findIndex((a) => a.id === item.id);
+      if (idx === -1) {
+        activities.push(item);
+      } else {
+        activities[idx] = item;
+      }
+      sendEvent({ type: "activity", activity: item });
+    };
+
+    const emitTodos = () => {
+      if (todos.length > 0) {
+        sendEvent({ type: "todos", todos: todos.map((t) => ({ ...t })) });
+      }
+    };
+
+    const setTodoStepStatus = (idx: number, status: "pending" | "in_progress" | "done" | "failed") => {
+      if (idx >= 0 && idx < todos.length) {
+        todos[idx].status = status;
+        emitTodos();
+      }
+    };
+
+    const performAgentWebSearch = async (query: string): Promise<string> => {
+      const cleanQ = query.trim().slice(0, 160);
+      if (!cleanQ) return "";
+      const actId = `act_web_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+      upsertActivity({
+        id: actId,
+        kind: "web_search",
+        label: `Searching web "${cleanQ}"`,
+        detail: "Wait a minute, let me check...",
+        status: "running",
+      });
+      sendEvent({ type: "web_search_start", query: cleanQ });
+      sendEvent({ type: "status", message: `Wait a minute, let me check "${cleanQ}"...` });
+      const results = await searchWebFree(cleanQ, 4).catch(() => []);
+      if (results.length > 0) {
+        for (const r of results) {
+          if (!seenSourceUrls.has(r.url)) {
+            seenSourceUrls.add(r.url);
+            let domain = "";
+            try {
+              domain = new URL(r.url).hostname.replace(/^www\./i, "");
+            } catch {
+              domain = "";
+            }
+            sources.push({ url: r.url, title: r.title, domain });
+          }
+        }
+        upsertActivity({
+          id: actId,
+          kind: "web_search",
+          label: `Searched web "${cleanQ}"`,
+          detail: `${sources.length} source${sources.length === 1 ? "" : "s"}`,
+          status: "done",
+          sources: [...sources],
+        });
+        sendEvent({ type: "web_sources", query: cleanQ, sources });
+        return formatWebResultsForPrompt(cleanQ, results);
+      }
+      upsertActivity({
+        id: actId,
+        kind: "web_search",
+        label: `Searched web "${cleanQ}"`,
+        detail: "No results",
+        status: "done",
+      });
+      sendEvent({ type: "web_sources", query: cleanQ, sources });
+      return `[Web Search Results for "${cleanQ}"] No live results returned.`;
+    };
+
+    if (engineMode === "local" && !isLocalServerRunning()) {
+      const reloaded = await ensurePrimaryModelReady().catch(() => null);
+      if (!reloaded) {
+        throw new Error(
+          "Built-in Qwen3 1.7B GGUF model is still loading on startup. Retry in a few seconds.",
+        );
+      }
+    }
+
+    // 1) CONVERSATIONAL FOLLOW-UP MODE (e.g. "thank you", "explain app.js", "what files exist?")
     if (isChatOnly) {
       sendEvent({ type: "mode", mode: "chat" });
-      const titleMatch = safeCode.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+      const titleMatch = projectSnapshot.indexHtml.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
       const appTitle = titleMatch ? titleMatch[1].trim() : "Current Live App";
       const chatSystem = buildSystemInstruction(
         memories,
-        `You are IGORA AI App Builder Assistant. The user is chatting with you inside the App Builder workspace (current live app: "${appTitle}").
-Respond warmly, concisely, and naturally in the same language the user used.
-- If they say "thank you" or compliment the app, reply politely and offer 1-2 helpful next-step ideas for improving the app.
-- If they ask a question about how the app works, explain clearly based on the current code context below.
-- Do NOT output a full HTML file unless they specifically ask to build or modify the app.
-Current app snapshot (truncated):
-${safeCode.slice(0, 3500)}`,
+        `IGORA App Builder Assistant (project: "${appTitle}"). Keep thinking brief (1 short sentence). Reply warmly and concisely in the user's language. Suggest 1–2 quick improvements if thanked. Do NOT dump full code unless asked.
+
+FILES:
+${projectSnapshot.treeText}
+
+SNAPSHOT:
+${projectSnapshot.keyFilesSnippet.slice(0, 2000)}`,
       );
 
       if (engineMode === "local") {
-        if (!isLocalServerRunning()) {
-          throw new Error(
-            "No local GGUF model is loaded yet. Open Local GGUF & System to load Qwen3 1.7B.",
-          );
-        }
         const msgs: LocalChatMessage[] = [
           { role: "system", content: chatSystem },
           ...recentHistory,
@@ -1368,7 +1945,8 @@ ${safeCode.slice(0, 3500)}`,
           messages: msgs,
           thinkingMode: Boolean(thinkingMode),
           target: "primary",
-          maxTokens: 700,
+          idSlot: 0,
+          maxTokens: 500,
           temperature: 0.65,
           signal: controller.signal,
           onThinking: (t) => sendEvent({ type: "thinking", text: t }),
@@ -1377,13 +1955,19 @@ ${safeCode.slice(0, 3500)}`,
         sendEvent({
           type: "done",
           mode: "chat",
-          explanation: result.content.trim() || "You're welcome! Let me know what you'd like to build or refine next.",
+          sources,
+          activities,
+          todos,
+          tree: projectSnapshot.tree,
+          previewUrl,
+          explanation:
+            result.content.trim() ||
+            "You're welcome! Let me know what you'd like to build or refine next.",
         });
         res.end();
         return;
       }
 
-      // Cloud fallback conversational mode
       const stream = await ai.interactions.create({
         model: "gemini-helium",
         input: safePrompt,
@@ -1402,118 +1986,579 @@ ${safeCode.slice(0, 3500)}`,
       sendEvent({
         type: "done",
         mode: "chat",
+        sources,
+        activities,
+        todos,
+        tree: projectSnapshot.tree,
+        previewUrl,
         explanation: full.trim() || "You're welcome! Tell me what you'd like to adjust next.",
       });
       res.end();
       return;
     }
 
-    // 2) PROFESSIONAL APP BUILD / FOLLOW-UP MODIFICATION MODE
+    // 2) AUTONOMOUS MULTI-FILE BUILD / COMMAND / DEPLOY MODE
     sendEvent({ type: "mode", mode: "build" });
 
-    let webInfo = "";
-    if (useWebSearch) {
-      sendEvent({ type: "status", message: "Searching live web references..." });
-      const results = await searchWebFree(safePrompt, 3).catch(() => []);
-      if (results.length > 0) {
-        webInfo = `\n\nReference context from live web search:\n${formatWebResultsForPrompt(safePrompt, results)}`;
+    // Initialize live Google AI Studio-style checklist immediately
+    let usingCustomTodos = false;
+    todos = [
+      { id: "step_plan", title: "Inspect workspace & plan changes", status: "in_progress" },
+      { id: "step_edit", title: "Create & edit project files", status: "pending" },
+      { id: "step_verify", title: "Verify code & run checks", status: "pending" },
+      { id: "step_deploy", title: "Deploy live Dev Server", status: "pending" },
+    ];
+    emitTodos();
+
+    // Show live file-read activity for existing key files inspected before editing
+    if (projectSnapshot.indexHtml) {
+      upsertActivity({
+        id: `act_init_read_${Date.now()}`,
+        kind: "read_file",
+        label: "Read index.html",
+        detail: `${projectSnapshot.indexHtml.length} B`,
+        targetPath: "index.html",
+        status: "done",
+      });
+    }
+
+    // Agent-decided lightweight logic/reference web check (isolated idSlot: 1 so Slot 0 KV cache stays hot!)
+    let webLogicBlock = "";
+    if (engineMode === "local") {
+      try {
+        const decision = await callLocalCompletion({
+          systemPrompt: `Date:${todayIso}. Need live web search ONLY for live facts/formulas/unknown APIs? UI/code/CSS/JS/files/commands=false. JSON {need_search,query}.`,
+          userPrompt: safePrompt,
+          maxTokens: 28,
+          temperature: 0,
+          thinkingMode: false,
+          idSlot: 1,
+          jsonSchema: {
+            type: "object",
+            properties: {
+              need_search: { type: "boolean" },
+              query: { type: "string" },
+            },
+            required: ["need_search", "query"],
+            additionalProperties: false,
+          },
+        });
+        const parsedDecision = JSON.parse(decision.content || "{}") as {
+          need_search?: boolean;
+          query?: string;
+        };
+        if (parsedDecision.need_search && typeof parsedDecision.query === "string" && parsedDecision.query.trim()) {
+          const formatted = await performAgentWebSearch(parsedDecision.query);
+          if (formatted) {
+            webLogicBlock = `\nWeb Reference (${todayIso}):\n${formatted}\n`;
+          }
+        }
+      } catch {
+        // Non-fatal: continue directly with agent's built-in engineering knowledge
       }
     }
 
     const libraryBlock = await buildPersistentLibraryPromptBlock();
-    const proArchitectPrompt = `You are a Principal Frontend Architect & Product Designer inside IGORA AI App Builder.
-Build a production-grade, visually refined, fully interactive single-file HTML5 web application.
 
-QUALITY STANDARDS (CRITICAL):
-- Include <script src="https://cdn.tailwindcss.com"></script> in <head>.
-- Craft an intentional, cohesive visual hierarchy: clean typography, generous whitespace, crisp borders, subtle elevation, responsive grid/flex layout, and accessible high-contrast palette (no generic rainbow gradients or cramped boxes).
-- Every single button, filter, tab, form, search input, metric, and toggle MUST work with clean inline vanilla JavaScript and real DOM state updates (persist user data with localStorage where helpful).
-- Pre-populate realistic starter state so the app feels immediately alive and ready to use on first load.
-- Never use alert(), prompt(), confirm(), or broken placeholder links.
-- Keep your internal reasoning concise (3–6 brief bullet points on layout, palette, and JS state) so the code streams quickly.
-${libraryBlock ? `\n${libraryBlock}\n` : ""}
-OUTPUT FORMAT:
-Return ONLY the complete valid <!doctype html> document from <!doctype html> to </html> with no markdown code fences around it.`;
+    const builderSystemPrompt = `IGORA App Builder Agent (${todayIso}). Live Dev Server: ${previewUrl}.
+Keep thinking ultra-brief (2-3 short lines max) so builds start immediately.
 
-    const isFollowUpModify = hasExistingCode && recentHistory.length > 0;
-    const userTaskPrompt = isFollowUpModify
-      ? `Follow-up modification request: ${safePrompt}${webInfo}\n\nKeep all working functionality from the existing app and cleanly apply the requested enhancement/fix.\n\nCurrent HTML:\n${safeCode.slice(0, 12000)}`
-      : `Create a complete, professional, interactive web application for:\n${safePrompt}${webInfo}`;
+WORKSPACE TOOLS (emit XML):
+- Checklist: <todo>Step 1 | Step 2 | Step 3</todo>
+- Read file: <read_file>src/app.js</read_file>
+- Create folder: <mkdir>src/components</mkdir>
+- Create/edit file: <write_file path="styles/main.css">/* css */</write_file>
+- Run command (node, npm, python3, ls, grep, git): <run_terminal>node --check src/app.js</run_terminal>
+- Web lookup (only if needed): <web_search>query</web_search>
+- Deploy Dev Server: <deploy_dev_server>Ready</deploy_dev_server>
+
+RULES:
+- Organize clean multi-file apps (index.html with Tailwind CDN + ./styles/main.css + ./src/app.js).
+- Clean, interactive UI, realistic data, zero alert()/prompt()/confirm().
+- After tool tags, write a brief plain summary (no XML tags).
+${libraryBlock ? `\n${libraryBlock}\n` : ""}${webLogicBlock}
+PROJECT FILES:
+${projectSnapshot.treeText}
+
+KEY FILES:
+${projectSnapshot.keyFilesSnippet.slice(0, 2800)}`;
 
     if (engineMode === "local") {
-      if (!isLocalServerRunning()) {
-        throw new Error(
-          "No local GGUF model is loaded yet. Open Local GGUF & System to load Qwen3 1.7B.",
-        );
-      }
-
-      sendEvent({
-        type: "status",
-        message: thinkingMode
-          ? "Thinking through UI architecture..."
-          : "Writing application code...",
-      });
-
-      let rawCode = "";
-      let codeStarted = false;
-      const msgs: LocalChatMessage[] = [
-        { role: "system", content: proArchitectPrompt },
+      const convo: LocalChatMessage[] = [
+        { role: "system", content: builderSystemPrompt },
         ...recentHistory.slice(-4),
-        { role: "user", content: userTaskPrompt },
+        { role: "user", content: safePrompt },
       ];
 
-      const result = await streamLocalCompletion({
-        messages: msgs,
-        thinkingMode: Boolean(thinkingMode),
-        target: "primary",
-        maxTokens: thinkingMode ? 1900 : 1550,
-        temperature: 0.3,
-        signal: controller.signal,
-        onThinking: (thought) => sendEvent({ type: "thinking", text: thought }),
-        onDelta: (chunk) => {
-          rawCode += chunk;
-          if (!codeStarted && rawCode.trim().length > 0) {
-            codeStarted = true;
-            sendEvent({ type: "status", message: "Generating live HTML, Tailwind & JS..." });
-          } else if (rawCode.length % 350 < chunk.length) {
-            sendEvent({
-              type: "status",
-              message: `Building app code (${Math.max(1, Math.round(rawCode.length / 100) / 10)} KB)...`,
-            });
-          }
-        },
-      });
+      let anyFilesWritten = false;
+      let anyCommandsRun = false;
+      let deployed = false;
+      let latestWrittenJs: string[] = [];
+      let totalVisibleSummary = "";
+      let lastRawContent = "";
 
-      const finalHtml = extractCleanHtmlDocument(rawCode || result.content, safePrompt);
+      for (let step = 0; step < 3; step++) {
+        sendEvent({
+          type: "status",
+          message:
+            step === 0
+              ? thinkingMode
+                ? "Planning architecture..."
+                : "Building project files..."
+              : "Continuing workspace updates...",
+        });
+
+        let stepVisible = "";
+        const filter = createAgentToolStreamFilter(
+          (chunk) => {
+            if (chunk) {
+              stepVisible += chunk;
+              if (!/^\s*<!doctype\s+html/i.test(stepVisible) && !/^\s*<html[\s>]/i.test(stepVisible)) {
+                sendEvent({ type: "delta", text: chunk });
+              }
+            }
+          },
+          (toolKind) => {
+            if (toolKind === "read_file") {
+              sendEvent({ type: "status", message: "Reading project file..." });
+            } else if (toolKind === "mkdir") {
+              if (!usingCustomTodos) {
+                setTodoStepStatus(0, "done");
+                setTodoStepStatus(1, "in_progress");
+              }
+              sendEvent({ type: "status", message: "Creating folder..." });
+            } else if (toolKind === "write_file") {
+              if (!usingCustomTodos) {
+                setTodoStepStatus(0, "done");
+                setTodoStepStatus(1, "in_progress");
+              }
+              sendEvent({ type: "status", message: "Editing project file..." });
+            } else if (toolKind === "run_terminal") {
+              if (!usingCustomTodos) {
+                setTodoStepStatus(1, "done");
+                setTodoStepStatus(2, "in_progress");
+              }
+              sendEvent({ type: "status", message: "Running project command..." });
+            } else if (toolKind === "web_search") {
+              sendEvent({ type: "status", message: "Wait a minute, let me check the web..." });
+            } else if (toolKind === "deploy_dev_server") {
+              if (!usingCustomTodos) {
+                setTodoStepStatus(2, "done");
+                setTodoStepStatus(3, "in_progress");
+              }
+              sendEvent({ type: "status", message: "Deploying live Dev Server..." });
+            }
+          },
+          (toolKind, innerText) => {
+            if (toolKind === "todo") {
+              const customSteps = parseTodoItemsFromText(innerText);
+              if (customSteps.length >= 2) {
+                usingCustomTodos = true;
+                todos = customSteps.map((title, idx) => ({
+                  id: `todo_custom_${idx}_${Date.now()}`,
+                  title,
+                  status: idx === 0 ? "in_progress" : "pending",
+                }));
+                emitTodos();
+              }
+            } else if (toolKind === "todo_done" && todos.length > 0) {
+              const doneNames = parseTodoItemsFromText(innerText).map((s) => s.toLowerCase());
+              for (const item of todos) {
+                if (doneNames.some((d) => item.title.toLowerCase().includes(d) || d.includes(item.title.toLowerCase()))) {
+                  item.status = "done";
+                }
+              }
+              const nextPending = todos.find((t) => t.status === "pending");
+              if (nextPending && !todos.some((t) => t.status === "in_progress")) {
+                nextPending.status = "in_progress";
+              }
+              emitTodos();
+            }
+          },
+        );
+
+        const turnResult = await streamLocalCompletion({
+          messages: convo,
+          thinkingMode: Boolean(thinkingMode),
+          target: "primary",
+          idSlot: 0,
+          maxTokens: step === 0 ? 2000 : 1100,
+          temperature: 0.25,
+          signal: controller.signal,
+          onThinking: (thought) => sendEvent({ type: "thinking", text: thought }),
+          onDelta: (chunk) => filter.push(chunk),
+        });
+
+        lastRawContent = turnResult.content;
+        const parsed = filter.flush();
+        if (parsed.visibleText && !/<!doctype\s+html|<html[\s>]/i.test(parsed.visibleText)) {
+          totalVisibleSummary = [totalVisibleSummary, parsed.visibleText].filter(Boolean).join("\n\n");
+        }
+
+        const observations: string[] = [];
+
+        // 1. Read project files (<read_file>)
+        for (const readPath of parsed.fileReads) {
+          const actId = `act_read_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+          upsertActivity({
+            id: actId,
+            kind: "read_file",
+            label: `Reading ${readPath}`,
+            targetPath: readPath,
+            status: "running",
+          });
+          try {
+            const file = await readProjectFile(projectId, readPath);
+            upsertActivity({
+              id: actId,
+              kind: "read_file",
+              label: `Read ${file.path}`,
+              detail: `${file.size} B`,
+              targetPath: file.path,
+              status: "done",
+            });
+            observations.push(`[File Content: ${file.path}]\n${file.content.slice(0, 3500)}`);
+          } catch (err) {
+            const errMsg = err instanceof Error ? err.message : "Could not read file.";
+            upsertActivity({
+              id: actId,
+              kind: "read_file",
+              label: `Read ${readPath}`,
+              detail: errMsg,
+              targetPath: readPath,
+              status: "error",
+            });
+            observations.push(`[File Read Error] ${readPath}: ${errMsg}`);
+          }
+        }
+
+        // 2. Mid-build autonomous web searches (<web_search>)
+        for (const q of parsed.webSearches) {
+          const webRes = await performAgentWebSearch(q);
+          observations.push(webRes);
+        }
+
+        // 3. Create folders (<mkdir>)
+        for (const dir of parsed.foldersToCreate) {
+          const actId = `act_mkdir_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+          try {
+            const created = await createProjectFolder(projectId, dir);
+            anyFilesWritten = true;
+            upsertActivity({
+              id: actId,
+              kind: "mkdir",
+              label: `Created folder ${created}/`,
+              targetPath: created,
+              status: "done",
+            });
+            sendEvent({
+              type: "workspace_action",
+              action: {
+                id: actId,
+                kind: "mkdir",
+                path: created,
+                detail: "Created folder",
+              },
+            });
+            observations.push(`[Folder Created] ${created}/`);
+          } catch (err) {
+            upsertActivity({
+              id: actId,
+              kind: "mkdir",
+              label: `Create folder ${dir}`,
+              detail: (err as Error)?.message,
+              status: "error",
+            });
+            observations.push(`[Folder Error] ${dir}: ${(err as Error)?.message}`);
+          }
+        }
+
+        // 4. Write or edit files (<write_file path="...">)
+        for (const fw of parsed.fileWrites) {
+          const actId = `act_file_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+          try {
+            const cleanContent = fw.content
+              .replace(/^```[a-zA-Z]*\r?\n/, "")
+              .replace(/\r?\n```\s*$/, "");
+            const saved = await writeProjectFile(projectId, fw.path, cleanContent);
+            anyFilesWritten = true;
+            if (/\.m?js$/i.test(saved.path)) {
+              latestWrittenJs.push(saved.path);
+            }
+            upsertActivity({
+              id: actId,
+              kind: saved.created ? "write_file" : "edit_file",
+              label: saved.created ? `Created ${saved.path}` : `Edited ${saved.path}`,
+              detail: `${saved.bytes} B`,
+              targetPath: saved.path,
+              status: "done",
+            });
+            sendEvent({
+              type: "workspace_action",
+              action: {
+                id: actId,
+                kind: "write_file",
+                path: saved.path,
+                detail: `${saved.created ? "Created" : "Edited"} · ${saved.bytes} B`,
+              },
+            });
+            observations.push(`[File ${saved.created ? "Created" : "Edited"}] ${saved.path} (${saved.bytes} bytes)`);
+          } catch (err) {
+            upsertActivity({
+              id: actId,
+              kind: "edit_file",
+              label: `Edit ${fw.path}`,
+              detail: (err as Error)?.message,
+              targetPath: fw.path,
+              status: "error",
+            });
+            observations.push(`[File Write Error] ${fw.path}: ${(err as Error)?.message}`);
+          }
+        }
+
+        if (anyFilesWritten && !usingCustomTodos) {
+          setTodoStepStatus(0, "done");
+          setTodoStepStatus(1, "done");
+          setTodoStepStatus(2, "in_progress");
+        }
+
+        let allCommandsOk = true;
+        // 5. Execute commands inside project workspace (<run_terminal>)
+        for (const cmd of parsed.terminalCommands) {
+          anyCommandsRun = true;
+          const actId = `act_cmd_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+          upsertActivity({
+            id: actId,
+            kind: "run_terminal",
+            label: `Running ${cmd}`,
+            status: "running",
+          });
+          sendEvent({ type: "status", message: `Running: ${cmd}` });
+          const execResult = await executeSandboxCommand(cmd, `apps/${projectId}`, googleAuth);
+          if (!execResult.ok) allCommandsOk = false;
+          upsertActivity({
+            id: actId,
+            kind: "run_terminal",
+            label: `Ran ${execResult.command}`,
+            detail: execResult.ok ? `exit 0 · ${execResult.durationMs}ms` : `exit ${execResult.exitCode ?? "err"}`,
+            status: execResult.ok ? "done" : "error",
+          });
+          sendEvent({
+            type: "tool_run",
+            toolRun: {
+              id: `run_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              command: execResult.command,
+              ok: execResult.ok,
+              exitCode: execResult.exitCode,
+              stdout: execResult.stdout,
+              stderr: execResult.stderr,
+              error: execResult.error,
+              durationMs: execResult.durationMs,
+              cwd: execResult.cwd,
+            },
+          });
+          observations.push(
+            [
+              `$ ${execResult.command} (exit ${execResult.exitCode ?? "err"})`,
+              execResult.stdout ? `STDOUT:\n${execResult.stdout.slice(0, 2500)}` : "",
+              execResult.stderr ? `STDERR:\n${execResult.stderr.slice(0, 1200)}` : "",
+              execResult.error ? `ERROR: ${execResult.error}` : "",
+            ]
+              .filter(Boolean)
+              .join("\n"),
+          );
+        }
+
+        if (parsed.deployRequested) {
+          deployed = true;
+        }
+
+        if (usingCustomTodos && todos.length > 0) {
+          const activeIdx = todos.findIndex((t) => t.status === "in_progress");
+          if (activeIdx !== -1 && activeIdx + 1 < todos.length) {
+            todos[activeIdx].status = "done";
+            todos[activeIdx + 1].status = "in_progress";
+            emitTodos();
+          }
+        }
+
+        // Refresh explorer tree live whenever files/folders/commands ran
+        if (
+          parsed.foldersToCreate.length > 0 ||
+          parsed.fileWrites.length > 0 ||
+          parsed.terminalCommands.length > 0
+        ) {
+          const liveTree = await listProjectTree(projectId);
+          sendEvent({ type: "workspace_tree", tree: liveTree, previewUrl });
+        }
+
+        const alreadyDeployedCleanly =
+          parsed.deployRequested &&
+          allCommandsOk &&
+          parsed.webSearches.length === 0 &&
+          parsed.fileReads.length === 0;
+        const needsFollowUp =
+          !alreadyDeployedCleanly &&
+          (parsed.fileReads.length > 0 ||
+            parsed.webSearches.length > 0 ||
+            (parsed.terminalCommands.length > 0 && (!allCommandsOk || !anyFilesWritten)) ||
+            (parsed.foldersToCreate.length > 0 && parsed.fileWrites.length === 0));
+
+        if (!needsFollowUp || step === 2) {
+          break;
+        }
+
+        convo.push({ role: "assistant", content: turnResult.content });
+        convo.push({
+          role: "user",
+          content: `[Workspace Results]\n${observations.join("\n\n")}\n\nContinue: create/edit files with <write_file path="...">, deploy with <deploy_dev_server>Ready</deploy_dev_server>, or write a brief final summary (no XML tags).`,
+        });
+      }
+
+      // Smart Fallback: if model output a full raw HTML document without <write_file>, write it to index.html
+      if (!anyFilesWritten && /<!doctype\s+html|<html[\s>]/i.test(lastRawContent)) {
+        const extractedHtml = extractCleanHtmlDocument(lastRawContent, safePrompt);
+        const saved = await writeProjectFile(projectId, "index.html", extractedHtml);
+        anyFilesWritten = true;
+        upsertActivity({
+          id: `act_html_${Date.now()}`,
+          kind: saved.created ? "write_file" : "edit_file",
+          label: saved.created ? `Created ${saved.path}` : `Edited ${saved.path}`,
+          detail: `${saved.bytes} B`,
+          targetPath: saved.path,
+          status: "done",
+        });
+        sendEvent({
+          type: "workspace_action",
+          action: {
+            id: `act_${Date.now()}_html`,
+            kind: "write_file",
+            path: saved.path,
+            detail: `${saved.bytes} B`,
+          },
+        });
+      }
+
+      // Automatic syntax check if JS files were written and no command was run yet
+      if (latestWrittenJs.length > 0 && !anyCommandsRun) {
+        const targetJs = latestWrittenJs[0];
+        if (!usingCustomTodos) setTodoStepStatus(2, "in_progress");
+        const actId = `act_chk_${Date.now()}`;
+        upsertActivity({
+          id: actId,
+          kind: "run_terminal",
+          label: `Checking ${targetJs}`,
+          status: "running",
+        });
+        const checkRes = await executeSandboxCommand(`node --check ${targetJs}`, `apps/${projectId}`, googleAuth);
+        upsertActivity({
+          id: actId,
+          kind: "run_terminal",
+          label: `Ran node --check ${targetJs}`,
+          detail: checkRes.ok ? `exit 0 · ${checkRes.durationMs}ms` : `exit ${checkRes.exitCode ?? "err"}`,
+          status: checkRes.ok ? "done" : "error",
+        });
+        sendEvent({
+          type: "tool_run",
+          toolRun: {
+            id: `run_${Date.now()}_chk`,
+            command: checkRes.command,
+            ok: checkRes.ok,
+            exitCode: checkRes.exitCode,
+            stdout: checkRes.stdout || (checkRes.ok ? "Syntax check passed (0 errors)." : ""),
+            stderr: checkRes.stderr,
+            error: checkRes.error,
+            durationMs: checkRes.durationMs,
+            cwd: checkRes.cwd,
+          },
+        });
+      }
+
+      const finalSnapshot = await buildProjectContextSummary(projectId);
+      const finalHtml = finalSnapshot.indexHtml || safeCode;
       const titleMatch = finalHtml.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
       const parsedTitle = titleMatch
         ? titleMatch[1].replace(/\s+/g, " ").trim().slice(0, 60)
         : safePrompt.slice(0, 42);
 
-      const summaryText = isFollowUpModify
-        ? `Updated **${parsedTitle}** with your requested changes and refreshed the live Dev Server. Ask a follow-up to tweak layout, styling, or add more features.`
-        : `Built **${parsedTitle}** and launched it in the live Dev Server. You can test it on the right, inspect the Code or Terminal tabs, or ask me for follow-up improvements.`;
+      if (anyFilesWritten || deployed) {
+        upsertActivity({
+          id: `act_deploy_${Date.now()}`,
+          kind: "deploy",
+          label: "Deployed live Dev Server",
+          detail: parsedTitle,
+          status: "done",
+        });
+        sendEvent({
+          type: "workspace_action",
+          action: {
+            id: `act_${Date.now()}_deploy`,
+            kind: "deploy",
+            path: previewUrl,
+            detail: "Dev Server live",
+          },
+        });
+        sendEvent({
+          type: "deploy",
+          previewUrl,
+          title: parsedTitle,
+          tree: finalSnapshot.tree,
+        });
+        sendEvent({
+          type: "code",
+          html: finalHtml,
+          title: parsedTitle,
+          previewUrl,
+          tree: finalSnapshot.tree,
+        });
+      } else {
+        sendEvent({
+          type: "workspace_tree",
+          tree: finalSnapshot.tree,
+          previewUrl,
+        });
+      }
 
-      sendEvent({ type: "code", html: finalHtml, title: parsedTitle });
-      sendEvent({ type: "delta", text: summaryText });
+      // Mark all todo checklist steps completed cleanly
+      if (todos.length > 0) {
+        todos = todos.map((t) => (t.status === "failed" ? t : { ...t, status: "done" }));
+        emitTodos();
+      }
+
+      const finalExplanation =
+        totalVisibleSummary.trim() ||
+        (anyFilesWritten
+          ? `Built & deployed **${parsedTitle}** to the live Dev Server. Click any file above to inspect it in **Code Explorer**, or ask for follow-up edits.`
+          : `Completed your workspace request for **${parsedTitle}**.`);
+
+      if (!totalVisibleSummary.trim()) {
+        sendEvent({ type: "delta", text: finalExplanation });
+      }
+
       sendEvent({
         type: "done",
         mode: "build",
         title: parsedTitle,
         html: finalHtml,
-        explanation: summaryText,
+        previewUrl,
+        tree: finalSnapshot.tree,
+        sources,
+        activities,
+        todos,
+        explanation: finalExplanation,
       });
       res.end();
       return;
     }
 
-    // Cloud mode
-    sendEvent({ type: "status", message: "Generating production app..." });
+    // Cloud mode (multi-file structured output)
+    sendEvent({ type: "status", message: "Generating multi-file workspace..." });
     const interaction = await ai.interactions.create({
       model: "gemini-helium",
-      input: userTaskPrompt,
-      system_instruction: `${proArchitectPrompt}\nReturn strict JSON matching the schema.`,
+      input: `${safePrompt}\n\nCurrent files:\n${projectSnapshot.treeText}`,
+      system_instruction: `${builderSystemPrompt}\nReturn strict JSON with title, explanation, folders (string[]), and files ({path, content}[]).`,
       generation_config: { thinking_level: "medium" },
+      tools: [{ type: "google_search" }],
       response_format: {
         type: "text",
         mime_type: "application/json",
@@ -1522,20 +2567,75 @@ Return ONLY the complete valid <!doctype html> document from <!doctype html> to 
           properties: {
             title: { type: "string" },
             explanation: { type: "string" },
-            html: { type: "string" },
+            folders: { type: "array", items: { type: "string" } },
+            files: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  path: { type: "string" },
+                  content: { type: "string" },
+                },
+                required: ["path", "content"],
+              },
+            },
           },
-          required: ["title", "explanation", "html"],
+          required: ["title", "explanation", "files"],
         },
       },
       store: false,
     });
+
     const parsed = JSON.parse(interaction.output_text?.trim() || "{}");
-    const finalHtml = extractCleanHtmlDocument(String(parsed.html || ""), safePrompt);
-    const title = String(parsed.title || "IGORA Sandbox App").slice(0, 80);
-    const explanation = String(parsed.explanation || `Built ${title} and updated the live Dev Server.`);
-    sendEvent({ type: "code", html: finalHtml, title });
+    if (Array.isArray(parsed.folders)) {
+      for (const dir of parsed.folders.slice(0, 8)) {
+        if (typeof dir === "string" && dir.trim()) {
+          const created = await createProjectFolder(projectId, dir).catch(() => null);
+          if (created) {
+            sendEvent({
+              type: "workspace_action",
+              action: { id: `act_${Date.now()}_${created}`, kind: "mkdir", path: created, detail: "Created folder" },
+            });
+          }
+        }
+      }
+    }
+    if (Array.isArray(parsed.files)) {
+      for (const f of parsed.files.slice(0, 10)) {
+        if (typeof f?.path === "string" && typeof f?.content === "string") {
+          const saved = await writeProjectFile(projectId, f.path, f.content).catch(() => null);
+          if (saved) {
+            sendEvent({
+              type: "workspace_action",
+              action: {
+                id: `act_${Date.now()}_${saved.path}`,
+                kind: "write_file",
+                path: saved.path,
+                detail: `${saved.bytes} bytes`,
+              },
+            });
+          }
+        }
+      }
+    }
+
+    const cloudSnapshot = await buildProjectContextSummary(projectId);
+    const finalHtml = cloudSnapshot.indexHtml || safeCode;
+    const title = String(parsed.title || "IGORA Studio App").slice(0, 80);
+    const explanation = String(parsed.explanation || `Built & deployed ${title} to the live Dev Server.`);
+    sendEvent({ type: "deploy", previewUrl, title, tree: cloudSnapshot.tree });
+    sendEvent({ type: "code", html: finalHtml, title, previewUrl, tree: cloudSnapshot.tree });
     sendEvent({ type: "delta", text: explanation });
-    sendEvent({ type: "done", mode: "build", title, html: finalHtml, explanation });
+    sendEvent({
+      type: "done",
+      mode: "build",
+      title,
+      html: finalHtml,
+      previewUrl,
+      tree: cloudSnapshot.tree,
+      sources,
+      explanation,
+    });
     res.end();
   } catch (err) {
     if ((err as Error)?.name !== "AbortError") {

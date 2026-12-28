@@ -331,12 +331,12 @@ export function SystemHub({
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
-                IGORA Backend Bridge (GitHub Pages &amp; Container Runtime)
+                IGORA Backend Bridge (Cloudflare Workers &amp; Container Runtime)
               </h2>
               <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
                 {isStaticPagesHost()
-                  ? "Running on GitHub Pages. Connect your IGORA Docker/Cloud/Codespaces backend URL below to enable both pre-baked GGUF models, Sandboxed Terminal, and persistent Library."
-                  : "Leave empty when running full-stack locally or in Cloud Run. On GitHub Pages, set your IGORA backend URL (or repo variable IGORA_API_BASE_URL)."}
+                  ? "Connect your running IGORA Dual-GGUF + Sandboxed Terminal backend URL below to enable both pre-baked GGUF models, Terminal, and persistent Library."
+                  : "Leave empty when running full-stack locally or in Cloud Run. On Cloudflare Workers (workers.dev), set IGORA_BACKEND_URL in Worker Variables or paste your backend URL here."}
               </p>
             </div>
           </div>
@@ -373,7 +373,7 @@ export function SystemHub({
                     ? `Dual-Loaded (RAM Optimized): ${runtime.loadedModelFile} + ${runtime.visionModelFile}`
                     : runtime?.loadedModelFile
                       ? `Primary active: ${runtime.loadedModelFile}${runtime.visionModelFile ? ` · Vision: ${runtime.visionModelFile}` : ""}`
-                      : "No GGUF model loaded yet — pick a model below to download and auto-load."}
+                      : "Auto-provisioning & loading built-in Qwen3 1.7B + SmolVLM2 500M GGUF models..."}
                 </p>
                 {(runtime?.loadedModelFile || runtime?.visionModelFile) && (
                   <div className="mt-2 flex flex-wrap gap-2 text-[11px] font-mono">
@@ -581,14 +581,17 @@ export function SystemHub({
                           {actionBusy === m.fileName ? "Loading..." : "Load"}
                         </button>
                       )}
-                      <button
-                        disabled={actionBusy !== null}
-                        onClick={() => handleDeleteModel(m.fileName)}
-                        className="rounded p-1 text-slate-400 hover:text-red-600"
-                        title="Delete model file"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+                      {m.fileName !== "Qwen3-1.7B-Q4_K_M.gguf" &&
+                        m.fileName !== "SmolVLM2-500M-Video-Instruct-Q8_0.gguf" && (
+                          <button
+                            disabled={actionBusy !== null}
+                            onClick={() => handleDeleteModel(m.fileName)}
+                            className="rounded p-1 text-slate-400 hover:text-red-600"
+                            title="Delete model file"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                     </div>
                   </div>
                 ))}
@@ -602,11 +605,11 @@ export function SystemHub({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
-                One-Click Hugging Face GGUF Catalog
+                Built-in &amp; Optional GGUF Models
               </h2>
               <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
-                Verified Qwen3 Thinking (119 languages), coding, and SmolVLM2 JPG/MP4 vision models
-                sized for direct server execution.
+                Qwen3 1.7B (Thinking + 119 Languages + Coding) and SmolVLM2 500M (JPG/MP4 Vision)
+                are pre-downloaded and auto-loaded automatically on server startup.
               </p>
             </div>
             <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
@@ -667,7 +670,7 @@ export function SystemHub({
                     </a>
                     {isLoaded ? (
                       <span className="text-xs font-medium text-teal-700 dark:text-teal-400">
-                        Loaded
+                        Auto-Loaded · Active
                       </span>
                     ) : alreadyDownloaded ? (
                       <button
@@ -677,6 +680,11 @@ export function SystemHub({
                       >
                         Load Model
                       </button>
+                    ) : item.fileName === "Qwen3-1.7B-Q4_K_M.gguf" ||
+                      item.fileName === "SmolVLM2-500M-Video-Instruct-Q8_0.gguf" ? (
+                      <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                        Auto-provisioning on boot...
+                      </span>
                     ) : (
                       <button
                         disabled={Boolean(dl?.active) || actionBusy !== null || !fits}
