@@ -14,10 +14,13 @@
     "not_found_handling": "single-page-application",
     "run_worker_first": ["/api/*", "/sandbox-preview/*"]
   },
+  "ai": {
+    "binding": "AI"
+  },
   "vars": {
-    // Optional: set your running IGORA Dual-GGUF + Terminal backend URL in Cloudflare Worker Settings -> Variables
-    // to transparently proxy /api/* and /sandbox-preview/* with zero CORS issues.
-    // Or add a GEMINI_API_KEY secret in Cloudflare Worker Settings for direct edge AI streaming.
+    // Runs free on Cloudflare Workers AI (env.AI) out of the box with zero API keys.
+    // Optional: set IGORA_BACKEND_URL in Cloudflare Worker Settings -> Variables
+    // to proxy /api/* and /sandbox-preview/* to a self-hosted Dual-GGUF + Terminal server.
     "IGORA_BACKEND_URL": ""
   }
 }
